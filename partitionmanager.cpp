@@ -478,12 +478,12 @@ int TWPartitionManager::ProcessFstab(std::string fstab_filename, const bool disp
   }
   LOGINFO("Done processing fstab files\n");
 
+  if (odm && !odm->Unmount(display_error)) return false;
+  if (ven && !ven->Unmount(display_error)) return false;
+
 #ifdef TW_LOAD_VENDOR_MODULES
   KernelModuleLoader::LoadVendorModules();
 #endif
-
-  if (odm && !odm->Unmount(display_error)) return false;
-  if (ven && !ven->Unmount(display_error)) return false;
 
   return true;
 }
@@ -498,6 +498,9 @@ bool TWPartitionManager::SetupFstabPartitions(const bool display_error) {
   UnlockBlockPartitions();
 
   //Setup Apex before decryption
+#ifdef TW_EXCLUDE_APEX
+  LOGINFO("Apex is disabled in this build\n");
+#else
   TWPartition* sys = FindPartitionByPath(GetAndroidRootPath());
   TWPartition* ven = FindPartitionByPath("/vendor");
   if (sys) {
@@ -506,9 +509,6 @@ bool TWPartitionManager::SetupFstabPartitions(const bool display_error) {
       if (ven) {
         ven->Mount(display_error);
       }
-#ifdef TW_EXCLUDE_APEX
-      LOGINFO("Apex is disabled in this build\n");
-#else
       if (!TwrpApex::LoadApexImages()) {
         LOGERR("Unable to load apex images from %s\n", TwrpApex::kApexDir.c_str());
         android::base::SetProperty("twrp.apex.loaded", "false");
@@ -516,12 +516,12 @@ bool TWPartitionManager::SetupFstabPartitions(const bool display_error) {
         android::base::SetProperty("twrp.apex.loaded", "true");
       }
       TWFunc::CheckAndRunScript("/sbin/resyncapex.sh", "apex");
-#endif
     }
   }
 #ifndef USE_VENDOR_LIBS
   if (ven && !ven->Unmount(display_error)) return false;
   if (sys && !sys->Unmount(display_error)) return false;
+#endif
 #endif
 
   // Finish startup mount cleanup before starting HALs and recovering keys.
