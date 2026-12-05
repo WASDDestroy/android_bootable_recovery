@@ -1367,6 +1367,20 @@ bool TWPartition::RestoreDeKeys() {
 #endif
 }
 
+// The kernel's default NLS can be ASCII. Keep directory entries in UTF-8
+// before they reach readdir(), rather than replacing unsupported names in the UI.
+static std::string UnicodeMountOptions(const std::string& filesystem,
+                                       const std::string& configured) {
+  if (filesystem != "vfat" && filesystem != "exfat") return configured;
+  for (const auto& option : android::base::Split(configured, ",")) {
+    if (option.starts_with("iocharset=") ||
+        (filesystem == "vfat" && (option == "utf8" || option.starts_with("utf8="))))
+      return configured;
+  }
+  const char* encoding = filesystem == "vfat" ? "utf8" : "iocharset=utf8";
+  return configured.empty() ? encoding : configured + ',' + encoding;
+}
+
 // Invalidates without waiting; defined with the async size state below.
 static void InvalidateDataSizeScan();
 
@@ -1392,7 +1406,13 @@ bool TWPartition::MountFilesystem(const bool display_error) {
 
   // Check the current file system before mounting
   CheckFsType();
-  if (current_file_system_ == "exfat") {
+  if (mount_read_only_) flags |= MS_RDONLY;
+  if (removable_ && current_file_system_ == "exfat") {
+    const auto options = UnicodeMountOptions(current_file_system_, mount_options_);
+    exfat_mounted = mount(actual_block_device_.c_str(), mount_point_.c_str(), "exfat", flags,
+                          options.c_str()) == 0;
+  }
+  if (current_file_system_ == "exfat" && !exfat_mounted) {
     const std::string cmd = std::format("/system/bin/mount -t exfat {} {}", actual_block_device_,
                                         mount_point_);
     LOGINFO("cmd: %s\n", cmd.c_str());
@@ -1428,15 +1448,17 @@ bool TWPartition::MountFilesystem(const bool display_error) {
         TWFunc::IsPathExists("/sys/module/tntfs")) current_file_system_ = "tntfs";
   }
 
-  if (mount_read_only_) flags |= MS_RDONLY;
-
   std::string mount_fs = current_file_system_;
   if (current_file_system_ == "exfat" &&
       TWFunc::IsPathExists("/sys/module/texfat")) mount_fs = "texfat";
 
+  const auto options = removable_ ? UnicodeMountOptions(mount_fs, mount_options_) : mount_options_;
   if (!exfat_mounted &&
       mount(actual_block_device_.c_str(), mount_point_.c_str(), mount_fs.c_str(), flags,
-            mount_options_.c_str()) != 0 &&
+            options.c_str()) != 0 &&
+      (options == mount_options_ ||
+       mount(actual_block_device_.c_str(), mount_point_.c_str(), mount_fs.c_str(), flags,
+             mount_options_.c_str()) != 0) &&
       mount(actual_block_device_.c_str(), mount_point_.c_str(), mount_fs.c_str(), flags,
             nullptr) != 0) {
     if (!removable_ && display_error) gui2_console::log_error("fail_mount", mount_point_, strerror(errno));
@@ -2768,22 +2790,29 @@ bool TWPartition::FindWildcardBlockDevices(const std::string& device) {
     LOGINFO("Error opening '%s': %s\n", path.c_str(), strerror(errno));
     return false;
   }
+  std::vector<std::pair<unsigned int, std::string>> devices;
   struct dirent* de;
   while ((de = readdir(d))) {
-    std::string_view name(de->d_name);
-    if (de->d_type != DT_BLK || name.size() <= wildcard_index || name.substr(0, wildcard_index) !=
-        Dev) continue;
-
+    const std::string_view name(de->d_name);
+    if (name.size() <= wildcard_index || !name.starts_with(Dev)) continue;
+    unsigned int number = 0;
+    const auto suffix = name.substr(wildcard_index);
+    const auto parsed = std::from_chars(suffix.data(), suffix.data() + suffix.size(), number);
+    if (parsed.ec != std::errc{} || parsed.ptr != suffix.data() + suffix.size()) continue;
+    struct stat st{};
+    if (stat((path + std::string(name)).c_str(), &st) != 0 || !S_ISBLK(st.st_mode)) continue;
+    devices.emplace_back(number, name);
+  }
+  closedir(d);
+  std::sort(devices.begin(), devices.end());
+  for (const auto& [number, name] : devices) {
     // GetPath() keeps the trailing slash, so do not add another one.
-    std::string item = path + de->d_name;
-    if (PartitionManager.FindPartitionByBlockDevice(item)) {
-      ++mount_point_index;
-      continue;
-    }
-    std::string child_mount;
-    do {
-      child_mount = std::format("{}-{}", mount_point_, ++mount_point_index);
-    } while (PartitionManager.FindPartitionByPath(child_mount));
+    std::string item = path + name;
+    mount_point_index = std::max(mount_point_index, static_cast<int>(number));
+    if (PartitionManager.FindPartitionByBlockDevice(item)) continue;
+    const std::string child_mount = std::format("{}-{}-{}", mount_point_, Dev, number);
+    // A late-arriving partition must not take another partition's identity.
+    if (PartitionManager.FindPartitionByPath(child_mount)) continue;
     auto* part = new TWPartition;
     std::string buffer = std::format("{} {} auto defaults defaults", item, child_mount);
     if (!part->ProcessFstabLine(buffer.c_str(), false, nullptr)) {
@@ -2793,7 +2822,7 @@ bool TWPartition::FindWildcardBlockDevices(const std::string& device) {
     // Discovery must not probe or mount a slow or damaged filesystem on the GUI thread.
     std::string display = storage_name_;
     if (PartitionManager.
-      StorageNameInUse(display)) display += " " + std::to_string(mount_point_index);
+      StorageNameInUse(display)) display += " " + std::to_string(number);
     part->storage_name_ = display;
     part->display_name_ = display;
     part->primary_block_device_ = item;
@@ -2811,7 +2840,6 @@ bool TWPartition::FindWildcardBlockDevices(const std::string& device) {
     TWPartitionManager::OutputPartition(part);
     PartitionManager.AddPartition(part);
   }
-  closedir(d);
   return mount_point_index > 0;
 }
 

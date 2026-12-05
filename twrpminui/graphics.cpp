@@ -14,74 +14,581 @@
  * limitations under the License.
  */
 
-#include <stdbool.h>
+// Baseline: current minui/graphics.cpp; local differences are marked TWRP.
+
+#include "graphics.h"
+
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
-#include <fcntl.h>
-#include <stdio.h>
+#include <memory>
+#include <new>
 
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <sys/types.h>
+#include <android-base/properties.h>
 
-#include <linux/fb.h>
-#include <linux/kd.h>
-
-#include <time.h>
-
-#include <cutils/properties.h>
-#include <pixelflinger/pixelflinger.h>
-#include "twrpminui/placement.h"
-#include "twrpminui/minui.h"
-#include "graphics.h"
-// For std::min and std::max
+#include "graphics_drm.h"
 #include <algorithm>
-#include "twrpminui/truetype.hpp"
-
+#include <limits>
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+#include "graphics_fbdev.h"
+#include "twrpminui/minui.h"
 
-struct GRFont {
-    GRSurface* texture;
-    int cwidth;
-    int cheight;
-};
+// TWRP: BoardConfig fallback defaults; minui properties still take priority.
+#ifndef OVERSCAN_PERCENT
+#define OVERSCAN_PERCENT 0
+#endif
+#ifndef TW_ROTATION
+#define TW_ROTATION 0
+#endif
 
-static minui_backend* gr_backend = NULL;
+static GRFont* gr_font = nullptr;
+static MinuiBackend* gr_backend = nullptr;
 
-static int overscan_percent = OVERSCAN_PERCENT;
 static int overscan_offset_x = 0;
 static int overscan_offset_y = 0;
 
-static unsigned char gr_current_r = 255;
-static unsigned char gr_current_g = 255;
-static unsigned char gr_current_b = 255;
+static uint32_t gr_current = ~0;
 
-GRSurface* gr_draw = NULL;
+// gr_draw is owned by backends.
+static GRSurface* gr_draw = nullptr;
+static GRRotation rotation = GRRotation::NONE;
+static PixelFormat pixel_format = PixelFormat::UNKNOWN;
+// The graphics backend list that provides fallback options for the default backend selection.
+// For example, it will fist try DRM, then try FBDEV if DRM is unavailable.
+constexpr auto default_backends = {
+    GraphicsBackend::DRM,
+    GraphicsBackend::FBDEV };
 
-static GGLContext *gr_context = 0;
-GGLSurface gr_mem_surface;
+// TWRP BEGIN: explicit LVGL/capture byte order and physical panel metadata.
 static GRPixelFormat gr_target_format = GRPixelFormat::UNKNOWN;
-static int gr_physical_width_mm = 0;
-static int gr_physical_height_mm = 0;
-static bool gr_raw_native_frame = false;
-static int gr_is_curr_clr_opaque = 0;
-static GRRect gr_frame_damage = { 0, 0, 0, 0 };
-static GRRect gr_damage_clip = { 0, 0, 0, 0 };
-static GRRect gr_object_clip = { 0, 0, 0, 0 };
-static bool gr_damage_clip_enabled = false;
-static bool gr_object_clip_enabled = false;
+static int gr_physical_width_mm = 0, gr_physical_height_mm = 0;
+static GRRect gr_frame_damage = {0, 0, 0, 0};
+static GRPixelFormat gr_format_from_property(const std::string& format) {
+  if (format == "RGBA_8888") return GRPixelFormat::RGBA8888;
+  if (format == "RGBX_8888") return GRPixelFormat::RGBX8888;
+  if (format == "BGRA_8888") return GRPixelFormat::BGRA8888;
+  if (format == "ABGR_8888") return GRPixelFormat::ABGR8888;
+  if (format == "ARGB_8888") return GRPixelFormat::ARGB8888;
+  if (format == "RGB_565") return GRPixelFormat::RGB565;
+  return GRPixelFormat::UNKNOWN;
+}
+// TWRP END
 
-unsigned int gr_rotation = 0;
-
-static bool rect_empty(const GRRect& rect)
-{
-    return rect.left >= rect.right || rect.top >= rect.bottom;
+static bool outside(int x, int y) {
+  auto swapped = (rotation == GRRotation::LEFT || rotation == GRRotation::RIGHT);
+  return x < 0 || x >= (swapped ? gr_draw->height : gr_draw->width) || y < 0 ||
+         y >= (swapped ? gr_draw->width : gr_draw->height);
 }
 
+const GRFont* gr_sys_font() {
+  return gr_font;
+}
+
+PixelFormat gr_pixel_format() {
+  return pixel_format;
+}
+
+int gr_measure(const GRFont* font, const char* s) {
+  if (font == nullptr) {
+    return -1;
+  }
+
+  return font->char_width * strlen(s);
+}
+
+int gr_font_size(const GRFont* font, int* x, int* y) {
+  if (font == nullptr) {
+    return -1;
+  }
+
+  *x = font->char_width;
+  *y = font->char_height;
+  return 0;
+}
+
+// Blends gr_current onto pix value, assumes alpha as most significant byte.
+static inline uint32_t pixel_blend_argb(uint8_t alpha, uint32_t pix) {
+  if (alpha == 255) return gr_current;
+  if (alpha == 0) return pix;
+  uint32_t pix_r = pix & 0xff;
+  uint32_t pix_g = pix & 0xff00;
+  uint32_t pix_b = pix & 0xff0000;
+  uint32_t cur_r = gr_current & 0xff;
+  uint32_t cur_g = gr_current & 0xff00;
+  uint32_t cur_b = gr_current & 0xff0000;
+
+  uint32_t out_r = (pix_r * (255 - alpha) + cur_r * alpha) / 255;
+  uint32_t out_g = (pix_g * (255 - alpha) + cur_g * alpha) / 255;
+  uint32_t out_b = (pix_b * (255 - alpha) + cur_b * alpha) / 255;
+
+  return (out_r & 0xff) | (out_g & 0xff00) | (out_b & 0xff0000) | (gr_current & 0xff000000);
+}
+
+static inline uint32_t pixel_blend_rgba(uint8_t alpha, uint32_t pix) {
+  if (alpha == 255) return gr_current;
+  if (alpha == 0) return pix;
+  uint32_t pix_r = pix & 0xff00;
+  uint32_t pix_g = pix & 0xff0000;
+  uint32_t pix_b = pix & 0xff000000;
+  uint32_t cur_r = gr_current & 0xff00;
+  uint32_t cur_g = gr_current & 0xff0000;
+  uint32_t cur_b = gr_current & 0xff000000;
+
+  uint32_t out_r = (pix_r * (255 - alpha) + cur_r * alpha) / 255;
+  uint32_t out_g = (pix_g * (255 - alpha) + cur_g * alpha) / 255;
+  uint32_t out_b = (pix_b * (255 - alpha) + cur_b * alpha) / 255;
+
+  return (gr_current & 0xff) | (out_r & 0xff00) | (out_g & 0xff0000) | (out_b & 0xff000000);
+}
+
+static inline uint32_t pixel_blend(uint8_t alpha, uint32_t pix) {
+  if (pixel_format == PixelFormat::RGBA) {
+    return pixel_blend_rgba(alpha, pix);
+  }
+  return pixel_blend_argb(alpha, pix);
+}
+
+static inline uint32_t get_alphamask() {
+  if (pixel_format == PixelFormat::RGBA) {
+    return 0x000000ff;
+  }
+  return 0xff000000;
+}
+
+static inline uint8_t get_alpha_shift() {
+  if (pixel_format == PixelFormat::RGBA) {
+    return 0;
+  }
+  return 24;
+}
+
+static inline uint8_t get_alpha(uint32_t pix) {
+  return static_cast<uint8_t>((pix & (gr_current & get_alphamask())) >> get_alpha_shift());
+}
+
+// Increments pixel pointer right, with current rotation.
+static void incr_x(uint32_t** p, int row_pixels) {
+  if (rotation == GRRotation::LEFT) {
+    *p = *p - row_pixels;
+  } else if (rotation == GRRotation::RIGHT) {
+    *p = *p + row_pixels;
+  } else if (rotation == GRRotation::DOWN) {
+    *p = *p - 1;
+  } else {  // GRRotation::NONE
+    *p = *p + 1;
+  }
+}
+
+// Increments pixel pointer down, with current rotation.
+static void incr_y(uint32_t** p, int row_pixels) {
+  if (rotation == GRRotation::LEFT) {
+    *p = *p + 1;
+  } else if (rotation == GRRotation::RIGHT) {
+    *p = *p - 1;
+  } else if (rotation == GRRotation::DOWN) {
+    *p = *p - row_pixels;
+  } else {  // GRRotation::NONE
+    *p = *p + row_pixels;
+  }
+}
+
+// Returns pixel pointer at given coordinates with rotation adjustment.
+static uint32_t* PixelAt(GRSurface* surface, int x, int y, int row_pixels) {
+  switch (rotation) {
+    case GRRotation::NONE:
+      return reinterpret_cast<uint32_t*>(surface->data()) + y * row_pixels + x;
+    case GRRotation::RIGHT:
+      return reinterpret_cast<uint32_t*>(surface->data()) + x * row_pixels + (surface->width - 1 - y); // TWRP: keep pixels within the rotated row.
+    case GRRotation::DOWN:
+      return reinterpret_cast<uint32_t*>(surface->data()) + (surface->height - 1 - y) * row_pixels +
+             (surface->width - 1 - x);
+    case GRRotation::LEFT:
+      return reinterpret_cast<uint32_t*>(surface->data()) + (surface->height - 1 - x) * row_pixels +
+             y;
+    default:
+      printf("invalid rotation %d", static_cast<int>(rotation));
+  }
+  return nullptr;
+}
+
+static void TextBlend(const uint8_t* src_p, int src_row_bytes, uint32_t* dst_p, int dst_row_pixels,
+                      int width, int height) {
+  uint8_t alpha_current = get_alpha(gr_current);
+  for (int j = 0; j < height; ++j) {
+    const uint8_t* sx = src_p;
+    uint32_t* px = dst_p;
+    for (int i = 0; i < width; ++i, incr_x(&px, dst_row_pixels)) {
+      uint8_t a = *sx++;
+      if (alpha_current < 255) a = (static_cast<uint32_t>(a) * alpha_current) / 255;
+      *px = pixel_blend(a, *px);
+    }
+    src_p += src_row_bytes;
+    incr_y(&dst_p, dst_row_pixels);
+  }
+}
+
+void gr_text(const GRFont* font, int x, int y, const char* s, bool bold) {
+  if (!font || !font->texture || (gr_current & get_alphamask()) == 0) return;
+
+  if (font->texture->pixel_bytes != 1) {
+    printf("gr_text: font has wrong format\n");
+    return;
+  }
+
+  bold = bold && (font->texture->height != font->char_height);
+
+  x += overscan_offset_x;
+  y += overscan_offset_y;
+
+  unsigned char ch;
+  while ((ch = *s++)) {
+    if (outside(x, y) || outside(x + font->char_width - 1, y + font->char_height - 1)) break;
+
+    if (ch < ' ' || ch > '~') {
+      ch = '?';
+    }
+
+    int row_pixels = gr_draw->row_bytes / gr_draw->pixel_bytes;
+    const uint8_t* src_p = font->texture->data() + ((ch - ' ') * font->char_width) +
+                           (bold ? font->char_height * font->texture->row_bytes : 0);
+    uint32_t* dst_p = PixelAt(gr_draw, x, y, row_pixels);
+
+    TextBlend(src_p, font->texture->row_bytes, dst_p, row_pixels, font->char_width,
+              font->char_height);
+
+    x += font->char_width;
+  }
+}
+
+void gr_texticon(int x, int y, const GRSurface* icon) {
+  if (icon == nullptr) return;
+
+  if (icon->pixel_bytes != 1) {
+    printf("gr_texticon: source has wrong format\n");
+    return;
+  }
+
+  x += overscan_offset_x;
+  y += overscan_offset_y;
+
+  if (outside(x, y) || outside(x + icon->width - 1, y + icon->height - 1)) return;
+
+  int row_pixels = gr_draw->row_bytes / gr_draw->pixel_bytes;
+  const uint8_t* src_p = icon->data();
+  uint32_t* dst_p = PixelAt(gr_draw, x, y, row_pixels);
+  TextBlend(src_p, icon->row_bytes, dst_p, row_pixels, icon->width, icon->height);
+}
+
+void gr_color(unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
+  uint32_t r32 = r, g32 = g, b32 = b, a32 = a;
+  if (pixel_format == PixelFormat::ARGB || pixel_format == PixelFormat::BGRA) {
+    gr_current = (a32 << 24) | (r32 << 16) | (g32 << 8) | b32;
+  } else if (pixel_format == PixelFormat::RGBA) {
+    gr_current = (b32 << 24) | (g32 << 16) | (r32 << 8) | a32;
+  } else {
+    gr_current = (a32 << 24) | (b32 << 16) | (g32 << 8) | r32;
+  }
+}
+
+void gr_clear() {
+  if ((gr_current & 0xff) == ((gr_current >> 8) & 0xff) &&
+      (gr_current & 0xff) == ((gr_current >> 16) & 0xff) &&
+      (gr_current & 0xff) == ((gr_current >> 24) & 0xff) &&
+      gr_draw->row_bytes == gr_draw->width * gr_draw->pixel_bytes) {
+    memset(gr_draw->data(), gr_current & 0xff, gr_draw->height * gr_draw->row_bytes);
+  } else {
+    uint32_t* px = reinterpret_cast<uint32_t*>(gr_draw->data());
+    int row_diff = gr_draw->row_bytes / gr_draw->pixel_bytes - gr_draw->width;
+    for (int y = 0; y < gr_draw->height; ++y) {
+      for (int x = 0; x < gr_draw->width; ++x) {
+        *px++ = gr_current;
+      }
+      px += row_diff;
+    }
+  }
+}
+
+void gr_fill(int x1, int y1, int x2, int y2) {
+  x1 += overscan_offset_x;
+  y1 += overscan_offset_y;
+
+  x2 += overscan_offset_x;
+  y2 += overscan_offset_y;
+
+  if (outside(x1, y1) || outside(x2 - 1, y2 - 1)) return;
+
+  int row_pixels = gr_draw->row_bytes / gr_draw->pixel_bytes;
+  uint32_t* p = PixelAt(gr_draw, x1, y1, row_pixels);
+  uint8_t alpha = get_alpha(gr_current);
+  if (alpha > 0) {
+    for (int y = y1; y < y2; ++y) {
+      uint32_t* px = p;
+      for (int x = x1; x < x2; ++x) {
+        *px = pixel_blend(alpha, *px);
+        incr_x(&px, row_pixels);
+      }
+      incr_y(&p, row_pixels);
+    }
+  }
+}
+
+void gr_blit(const GRSurface* source, int sx, int sy, int w, int h, int dx, int dy) {
+  if (source == nullptr) return;
+
+  if (gr_draw->pixel_bytes != source->pixel_bytes) {
+    printf("gr_blit: source has wrong format\n");
+    return;
+  }
+
+  dx += overscan_offset_x;
+  dy += overscan_offset_y;
+
+  if (outside(dx, dy) || outside(dx + w - 1, dy + h - 1)) return;
+
+  if (rotation != GRRotation::NONE) {
+    int src_row_pixels = source->row_bytes / source->pixel_bytes;
+    int row_pixels = gr_draw->row_bytes / gr_draw->pixel_bytes;
+    const uint32_t* src_py =
+        reinterpret_cast<const uint32_t*>(source->data()) + sy * source->row_bytes / 4 + sx;
+    uint32_t* dst_py = PixelAt(gr_draw, dx, dy, row_pixels);
+
+    for (int y = 0; y < h; y += 1) {
+      const uint32_t* src_px = src_py;
+      uint32_t* dst_px = dst_py;
+      for (int x = 0; x < w; x += 1) {
+        *dst_px = *src_px++;
+        incr_x(&dst_px, row_pixels);
+      }
+      src_py += src_row_pixels;
+      incr_y(&dst_py, row_pixels);
+    }
+  } else {
+    const uint8_t* src_p = source->data() + sy * source->row_bytes + sx * source->pixel_bytes;
+    uint8_t* dst_p = gr_draw->data() + dy * gr_draw->row_bytes + dx * gr_draw->pixel_bytes;
+
+    for (int i = 0; i < h; ++i) {
+      memcpy(dst_p, src_p, w * source->pixel_bytes);
+      src_p += source->row_bytes;
+      dst_p += gr_draw->row_bytes;
+    }
+  }
+}
+
+unsigned int gr_get_width(const GRSurface* surface) {
+  if (surface == nullptr) {
+    return 0;
+  }
+  return surface->width;
+}
+
+unsigned int gr_get_height(const GRSurface* surface) {
+  if (surface == nullptr) {
+    return 0;
+  }
+  return surface->height;
+}
+
+int gr_init_font(const char* name, GRFont** dest) {
+  // TWRP: pair allocation with gr_exit ownership across GUI2 lifecycles.
+  GRFont* font = new (std::nothrow) GRFont{};
+  if (font == nullptr) {
+    return -1;
+  }
+
+  int res = res_create_alpha_surface(name, &(font->texture));
+  if (res < 0) {
+    delete font;
+    return res;
+  }
+
+  // The font image should be a 96x2 array of character images.  The
+  // columns are the printable ASCII characters 0x20 - 0x7f.  The
+  // top row is regular text; the bottom row is bold.
+  font->char_width = font->texture->width / 96;
+  font->char_height = font->texture->height / 2;
+
+  *dest = font;
+
+  return 0;
+}
+
+void gr_flip() {
+  gr_draw = gr_backend->Flip();
+  // TWRP: consumed by DRM partial presentation.
+  gr_reset_damage();
+}
+
+std::unique_ptr<MinuiBackend> create_backend(GraphicsBackend backend) {
+  switch (backend) {
+    case GraphicsBackend::DRM:
+      return std::make_unique<MinuiBackendDrm>();
+    case GraphicsBackend::FBDEV:
+      return std::make_unique<MinuiBackendFbdev>();
+    default:
+      return nullptr;
+  }
+}
+
+int gr_init() {
+  return gr_init(default_backends);
+}
+
+int gr_init(std::initializer_list<GraphicsBackend> backends) {
+  // TWRP: initialization failure and repeated GUI2 lifecycles share cleanup.
+  gr_exit();
+  gr_reset_damage();
+  // pixel_format needs to be set before loading any resources or initializing backends.
+  std::string format = android::base::GetProperty("ro.minui.pixel_format", "");
+  if (format == "ABGR_8888") {
+    pixel_format = PixelFormat::ABGR;
+  } else if (format == "RGBX_8888") {
+    pixel_format = PixelFormat::RGBX;
+  } else if (format == "ARGB_8888") {
+    pixel_format = PixelFormat::ARGB;
+  } else if (format == "BGRA_8888") {
+    pixel_format = PixelFormat::BGRA;
+  } else if (format == "RGBA_8888") {
+    pixel_format = PixelFormat::RGBA;
+  } else {
+    pixel_format = PixelFormat::UNKNOWN;
+  }
+
+  // TWRP: BoardConfig is a fallback; explicit minui properties take priority.
+  if (format.empty()) {
+#if defined(RECOVERY_FORCE_RGB_565)
+    gr_set_pixel_format(GRPixelFormat::RGB565);
+#elif defined(RECOVERY_RGBA)
+    gr_set_pixel_format(GRPixelFormat::RGBA8888);
+#elif defined(RECOVERY_RGBX)
+    gr_set_pixel_format(GRPixelFormat::RGBX8888);
+#elif defined(RECOVERY_BGRA)
+    gr_set_pixel_format(GRPixelFormat::BGRA8888);
+#elif defined(RECOVERY_ABGR)
+    gr_set_pixel_format(GRPixelFormat::ABGR8888);
+#elif defined(RECOVERY_ARGB)
+    gr_set_pixel_format(GRPixelFormat::ARGB8888);
+#else
+    gr_set_pixel_format(GRPixelFormat::RGB565);
+#endif
+  } else {
+    gr_set_pixel_format(gr_format_from_property(format));
+  }
+
+  int ret = gr_init_font("font", &gr_font);
+  if (ret != 0) {
+    printf("Failed to init font: %d, continuing graphic backend initialization without font file\n",
+           ret);
+  }
+
+  std::unique_ptr<MinuiBackend> minui_backend;
+  for (GraphicsBackend backend : backends) {
+    minui_backend = create_backend(backend);
+    if (!minui_backend) {
+      printf("gr_init: minui_backend %d is a nullptr\n", static_cast<int>(backend));
+      continue;
+    }
+    gr_draw = minui_backend->Init();
+    if (gr_draw) break;
+  }
+
+  if (!gr_draw) {
+    return -1;
+  }
+
+  gr_backend = minui_backend.release();
+
+  int overscan_percent = android::base::GetIntProperty("ro.minui.overscan_percent", OVERSCAN_PERCENT);
+  overscan_offset_x = gr_draw->width * overscan_percent / 100;
+  overscan_offset_y = gr_draw->height * overscan_percent / 100;
+
+  gr_flip();
+  gr_flip();
+  if (!gr_draw) {
+    printf("gr_init: gr_draw becomes nullptr after gr_flip\n");
+    gr_exit();
+    return -1;
+  }
+
+  std::string rotation_str =
+      android::base::GetProperty("ro.minui.default_rotation", "ROTATION_NONE");
+  if (rotation_str == "ROTATION_RIGHT") {
+    gr_rotate(GRRotation::RIGHT);
+  } else if (rotation_str == "ROTATION_DOWN") {
+    gr_rotate(GRRotation::DOWN);
+  } else if (rotation_str == "ROTATION_LEFT") {
+    gr_rotate(GRRotation::LEFT);
+  } else {  // "ROTATION_NONE" or unknown string
+    gr_rotate(GRRotation::NONE);
+  }
+
+  // TWRP: persisted panel rotation overrides the minui default (d32b7ebf).
+  const int panel_rotation = android::base::GetIntProperty("persist.twrp.rotation", TW_ROTATION);
+  if (android::base::GetProperty("ro.minui.default_rotation", "").empty() ||
+      !android::base::GetProperty("persist.twrp.rotation", "").empty()) {
+    switch (panel_rotation) {
+      case 90: gr_rotate(GRRotation::RIGHT); break;
+      case 180: gr_rotate(GRRotation::DOWN); break;
+      case 270: gr_rotate(GRRotation::LEFT); break;
+      default: gr_rotate(GRRotation::NONE); break;
+    }
+  }
+
+  if (gr_draw->pixel_bytes != 4) {
+    printf("gr_init: Only 4-byte pixel formats supported\n");
+  }
+
+  return 0;
+}
+
+void gr_exit() {
+  delete gr_backend;
+  gr_backend = nullptr;
+  gr_draw = nullptr;
+  gr_physical_width_mm = gr_physical_height_mm = 0; // TWRP: no stale panel metrics.
+
+  // TWRP: the native font owns its texture as well as the font descriptor.
+  if (gr_font) delete gr_font->texture;
+  delete gr_font;
+  gr_font = nullptr;
+}
+
+int gr_fb_width() {
+  return (rotation == GRRotation::LEFT || rotation == GRRotation::RIGHT)
+             ? gr_draw->height - 2 * overscan_offset_y
+             : gr_draw->width - 2 * overscan_offset_x;
+}
+
+int gr_fb_height() {
+  return (rotation == GRRotation::LEFT || rotation == GRRotation::RIGHT)
+             ? gr_draw->width - 2 * overscan_offset_x
+             : gr_draw->height - 2 * overscan_offset_y;
+}
+
+void gr_fb_blank(bool blank) {
+  gr_backend->Blank(blank);
+}
+
+void gr_fb_blank(bool blank, int index) {
+  gr_backend->Blank(blank, static_cast<MinuiBackend::DrmConnector>(index));
+}
+
+void gr_rotate(GRRotation rot) {
+  rotation = rot;
+}
+
+GRRotation gr_get_rotation() {
+  return rotation;
+}
+
+bool gr_has_multiple_connectors() {
+  return gr_backend->HasMultipleConnectors();
+}
+
+// TWRP BEGIN: LVGL flush, damage, screenshot and recorder extensions (b7457030, 02827311).
 static void raw_bgrx_to_rgbx(const uint8_t* source, uint8_t* destination,
                              size_t pixel_count)
 {
@@ -114,76 +621,15 @@ static void raw_bgrx_to_rgbx(const uint8_t* source, uint8_t* destination,
     }
 }
 
-static GRRect intersect_rects(const GRRect& first, const GRRect& second)
-{
-    return {
-        std::max(first.left, second.left),
-        std::max(first.top, second.top),
-        std::min(first.right, second.right),
-        std::min(first.bottom, second.bottom),
-    };
-}
-
-static GRRect display_rect(int x, int y, int w, int h)
-{
-    const int x0 = ROTATION_X_DISP(x, y, gr_draw->width);
-    const int y0 = ROTATION_Y_DISP(x, y, gr_draw->height);
-    const int x1 = ROTATION_X_DISP(x + w, y + h, gr_draw->width);
-    const int y1 = ROTATION_Y_DISP(x + w, y + h, gr_draw->height);
-    return {
-        std::min(x0, x1), std::min(y0, y1),
-        std::max(x0, x1), std::max(y0, y1),
-    };
-}
-
-static void apply_render_clip()
-{
-    if (!gr_context)
-        return;
-
-    GRRect clip = { 0, 0, gr_draw->width, gr_draw->height };
-    bool enabled = false;
-    if (gr_damage_clip_enabled) {
-        clip = gr_damage_clip;
-        enabled = true;
-    }
-    if (gr_object_clip_enabled) {
-        clip = enabled ? intersect_rects(clip, gr_object_clip) : gr_object_clip;
-        enabled = true;
-    }
-
-    if (!enabled) {
-        gr_context->disable(gr_context, GGL_SCISSOR_TEST);
-        return;
-    }
-
-    clip.left = std::clamp(clip.left, 0, gr_draw->width);
-    clip.top = std::clamp(clip.top, 0, gr_draw->height);
-    clip.right = std::clamp(clip.right, clip.left, gr_draw->width);
-    clip.bottom = std::clamp(clip.bottom, clip.top, gr_draw->height);
-    gr_context->scissor(gr_context, clip.left, clip.top,
-                        clip.right - clip.left, clip.bottom - clip.top);
-    gr_context->enable(gr_context, GGL_SCISSOR_TEST);
-}
-
 void gr_damage(int left, int top, int right, int bottom)
 {
     if (!gr_draw)
         return;
 
-    left = std::clamp(left, 0, gr_draw->width);
-    top = std::clamp(top, 0, gr_draw->height);
-    right = std::clamp(right, 0, gr_draw->width);
-    bottom = std::clamp(bottom, 0, gr_draw->height);
-    GRRect damage = { left, top, right, bottom };
-    if (gr_damage_clip_enabled)
-        damage = intersect_rects(damage, gr_damage_clip);
-    if (gr_object_clip_enabled)
-        damage = intersect_rects(damage, gr_object_clip);
-    left = damage.left;
-    top = damage.top;
-    right = damage.right;
-    bottom = damage.bottom;
+    left = std::clamp(left, 0, static_cast<int>(gr_draw->width));
+    top = std::clamp(top, 0, static_cast<int>(gr_draw->height));
+    right = std::clamp(right, 0, static_cast<int>(gr_draw->width));
+    bottom = std::clamp(bottom, 0, static_cast<int>(gr_draw->height));
     if (left >= right || top >= bottom)
         return;
 
@@ -209,311 +655,29 @@ void gr_reset_damage()
     gr_frame_damage = { 0, 0, 0, 0 };
 }
 
-void gr_invalidate(int x, int y, int w, int h)
-{
-    if (!gr_draw || w <= 0 || h <= 0)
-        return;
-
-    const GRRect damage = display_rect(x, y, w, h);
-    gr_damage(damage.left, damage.top, damage.right, damage.bottom);
-}
-
-bool gr_begin_damage_clip()
-{
-    if (rect_empty(gr_frame_damage))
-        return false;
-
-    gr_damage_clip = gr_frame_damage;
-    gr_damage_clip_enabled = true;
-    apply_render_clip();
-    return true;
-}
-
-void gr_end_damage_clip()
-{
-    gr_damage_clip_enabled = false;
-    gr_object_clip_enabled = false;
-    apply_render_clip();
-}
-
-GRPixelFormat gr_pixel_format(void)
+GRPixelFormat gr_frame_pixel_format()
 {
     return gr_target_format;
 }
 
-void gr_set_pixel_format(GRPixelFormat format)
-{
-    if (format != GRPixelFormat::UNKNOWN)
-        gr_target_format = format;
+void gr_set_pixel_format(GRPixelFormat format) {
+  gr_target_format = format;
+  switch (format) {
+    case GRPixelFormat::RGB565: pixel_format = PixelFormat::RGB565; break;
+    case GRPixelFormat::RGBA8888: pixel_format = PixelFormat::RGBA; break;
+    case GRPixelFormat::RGBX8888: pixel_format = PixelFormat::RGBX; break;
+    case GRPixelFormat::BGRA8888: pixel_format = PixelFormat::BGRA; break;
+    case GRPixelFormat::ABGR8888: pixel_format = PixelFormat::ABGR; break;
+    case GRPixelFormat::ARGB8888:
+    case GRPixelFormat::XRGB8888: pixel_format = PixelFormat::ARGB; break;
+    default: pixel_format = PixelFormat::UNKNOWN; break;
+  }
 }
 
 void gr_set_physical_size(int width_mm, int height_mm)
 {
     gr_physical_width_mm = width_mm;
     gr_physical_height_mm = height_mm;
-}
-
-bool gr_raw_frame_native()
-{
-    return gr_raw_native_frame;
-}
-
-void gr_raw_frame_done()
-{
-    gr_raw_native_frame = false;
-}
-
-int gr_textEx_scaleW(int x, int y, const char *s, void* pFont, int max_width, int placement, int scale)
-{
-    GGLContext *gl = gr_context;
-    void* vfont = pFont;
-    GRFont *font = (GRFont*) pFont;
-    int y_scale = 0, measured_width, measured_height, new_height;
-
-    if (!s || strlen(s) == 0 || !font)
-        return 0;
-
-    measured_height = twrpTruetype::gr_ttf_getMaxFontHeight(font);
-
-    if (scale) {
-        measured_width = twrpTruetype::gr_ttf_measureEx(s, vfont);
-        if (measured_width > max_width) {
-            // Adjust font size down until the text fits
-            void *new_font = twrpTruetype::gr_ttf_scaleFont(vfont, max_width, measured_width);
-            if (!new_font) {
-                printf("gr_textEx_scaleW new_font is NULL\n");
-                return 0;
-            }
-            measured_width = twrpTruetype::gr_ttf_measureEx(s, new_font);
-            // These next 2 lines adjust the y point based on the new font's height
-            new_height = twrpTruetype::gr_ttf_getMaxFontHeight(new_font);
-            y_scale = (measured_height - new_height) / 2;
-            vfont = new_font;
-        }
-    } else
-        measured_width = twrpTruetype::gr_ttf_measureEx(s, vfont);
-
-    int x_adj = measured_width;
-    if (measured_width > max_width)
-        x_adj = max_width;
-
-    if (placement != TOP_LEFT && placement != BOTTOM_LEFT && placement != TEXT_ONLY_RIGHT) {
-        if (placement == CENTER || placement == CENTER_X_ONLY)
-            x -= (x_adj / 2);
-        else
-            x -= x_adj;
-    }
-
-    if (placement != TOP_LEFT && placement != TOP_RIGHT) {
-        if (placement == CENTER || placement == TEXT_ONLY_RIGHT)
-            y -= (measured_height / 2);
-        else if (placement == BOTTOM_LEFT || placement == BOTTOM_RIGHT)
-            y -= measured_height;
-    }
-    return twrpTruetype::gr_ttf_textExWH(gl, x, y + y_scale, s, vfont, measured_width + x, -1, gr_draw);
-}
-
-void gr_clip(int x, int y, int w, int h)
-{
-    gr_object_clip = display_rect(x, y, w, h);
-    gr_object_clip_enabled = true;
-    apply_render_clip();
-}
-
-void gr_noclip()
-{
-    gr_object_clip_enabled = false;
-    apply_render_clip();
-}
-
-void gr_line(int x0, int y0, int x1, int y1, int width)
-{
-    GGLContext *gl = gr_context;
-    int x0_disp, y0_disp, x1_disp, y1_disp;
-
-    x0_disp = ROTATION_X_DISP(x0, y0, gr_draw->width);
-    y0_disp = ROTATION_Y_DISP(x0, y0, gr_draw->height);
-    x1_disp = ROTATION_X_DISP(x1, y1, gr_draw->width);
-    y1_disp = ROTATION_Y_DISP(x1, y1, gr_draw->height);
-
-    if(gr_is_curr_clr_opaque)
-        gl->disable(gl, GGL_BLEND);
-
-    const int coords0[2] = { x0_disp << 4, y0_disp << 4 };
-    const int coords1[2] = { x1_disp << 4, y1_disp << 4 };
-    gl->linex(gl, coords0, coords1, width << 4);
-    const int half_width = (width + 1) / 2;
-    gr_damage(std::min(x0_disp, x1_disp) - half_width,
-              std::min(y0_disp, y1_disp) - half_width,
-              std::max(x0_disp, x1_disp) + half_width + 1,
-              std::max(y0_disp, y1_disp) + half_width + 1);
-
-    if(gr_is_curr_clr_opaque)
-        gl->enable(gl, GGL_BLEND);
-}
-
-gr_surface gr_render_circle(int radius, unsigned char r, unsigned char g, unsigned char b, unsigned char a)
-{
-    int rx, ry;
-    GGLSurface *surface;
-    const int diameter = radius*2 + 1;
-    const int radius_check = radius*radius + radius*0.8;
-    const uint32_t px = (a << 24) | (b << 16) | (g << 8) | r;
-    uint32_t *data;
-
-    surface = (GGLSurface *)malloc(sizeof(GGLSurface));
-    memset(surface, 0, sizeof(GGLSurface));
-
-    data = (uint32_t *)malloc(diameter * diameter * 4);
-    memset(data, 0, diameter * diameter * 4);
-
-    surface->version = sizeof(surface);
-    surface->width = diameter;
-    surface->height = diameter;
-    surface->stride = diameter;
-    surface->data = (GGLubyte*)data;
-#if defined(RECOVERY_BGRA)
-    surface->format = GGL_PIXEL_FORMAT_BGRA_8888;
-#else
-    surface->format = GGL_PIXEL_FORMAT_RGBA_8888;
-#endif
-
-    for(ry = -radius; ry <= radius; ++ry)
-        for(rx = -radius; rx <= radius; ++rx)
-            if(rx*rx+ry*ry <= radius_check)
-                *(data + diameter*(radius + ry) + (radius+rx)) = px;
-
-    return (gr_surface)surface;
-}
-
-void gr_color(unsigned char r, unsigned char g, unsigned char b, unsigned char a)
-{
-    GGLContext *gl = gr_context;
-    GGLint color[4];
-#if defined(RECOVERY_ARGB) || defined(RECOVERY_BGRA) || defined(RECOVERY_ABGR)
-    color[0] = ((b << 8) | r) + 1;
-    color[1] = ((g << 8) | g) + 1;
-    color[2] = ((r << 8) | b) + 1;
-    color[3] = ((a << 8) | a) + 1;
-#else
-    color[0] = ((r << 8) | r) + 1;
-    color[1] = ((g << 8) | g) + 1;
-    color[2] = ((b << 8) | b) + 1;
-    color[3] = ((a << 8) | a) + 1;
-#endif
-    gl->color4xv(gl, color);
-
-    gr_is_curr_clr_opaque = (a == 255);
-}
-
-void gr_clear()
-{
-    if (gr_draw->pixel_bytes == 2) {
-        gr_fill(0, 0, gr_fb_width(), gr_fb_height());
-        return;
-    }
-
-    // This code only works on 32bpp devices
-    if (gr_current_r == gr_current_g && gr_current_r == gr_current_b) {
-        memset(gr_draw->data, gr_current_r, gr_draw->height * gr_draw->row_bytes);
-    } else {
-        unsigned char* px = gr_draw->data;
-        for (int y = 0; y < gr_draw->height; ++y) {
-            for (int x = 0; x < gr_draw->width; ++x) {
-                *px++ = gr_current_r;
-                *px++ = gr_current_g;
-                *px++ = gr_current_b;
-                px++;
-            }
-            px += gr_draw->row_bytes - (gr_draw->width * gr_draw->pixel_bytes);
-        }
-    }
-    gr_damage(0, 0, gr_draw->width, gr_draw->height);
-}
-
-void gr_fill(int x, int y, int w, int h)
-{
-    GGLContext *gl = gr_context;
-    int x0_disp, y0_disp, x1_disp, y1_disp;
-    int l_disp, r_disp, t_disp, b_disp;
-
-    if(gr_is_curr_clr_opaque)
-        gl->disable(gl, GGL_BLEND);
-
-    x0_disp = ROTATION_X_DISP(x, y, gr_draw->width);
-    y0_disp = ROTATION_Y_DISP(x, y, gr_draw->height);
-    x1_disp = ROTATION_X_DISP(x + w, y + h, gr_draw->width);
-    y1_disp = ROTATION_Y_DISP(x + w, y + h, gr_draw->height);
-    l_disp = std::min(x0_disp, x1_disp);
-    r_disp = std::max(x0_disp, x1_disp);
-    t_disp = std::min(y0_disp, y1_disp);
-    b_disp = std::max(y0_disp, y1_disp);
-    gl->recti(gl, l_disp, t_disp, r_disp, b_disp);
-    gr_damage(l_disp, t_disp, r_disp, b_disp);
-
-    if(gr_is_curr_clr_opaque)
-        gl->enable(gl, GGL_BLEND);
-}
-
-void gr_blit(gr_surface source, int sx, int sy, int w, int h, int dx, int dy)
-{
-    if (gr_context == NULL) {
-        return;
-    }
-
-    GGLContext *gl = gr_context;
-    GGLSurface *surface = (GGLSurface*)source;
-
-    if(surface->format == GGL_PIXEL_FORMAT_RGBX_8888)
-        gl->disable(gl, GGL_BLEND);
-
-    int dx0_disp, dy0_disp, dx1_disp, dy1_disp;
-    int l_disp, r_disp, t_disp, b_disp;
-
-    // Figuring out display coordinates works for gr_rotation == 0 too,
-    // and isn't as expensive as allocating and rotating another surface,
-    // so we do this anyway.
-    dx0_disp = ROTATION_X_DISP(dx, dy, gr_draw->width);
-    dy0_disp = ROTATION_Y_DISP(dx, dy, gr_draw->height);
-    dx1_disp = ROTATION_X_DISP(dx + w, dy + h, gr_draw->width);
-    dy1_disp = ROTATION_Y_DISP(dx + w, dy + h, gr_draw->height);
-    l_disp = std::min(dx0_disp, dx1_disp);
-    r_disp = std::max(dx0_disp, dx1_disp);
-    t_disp = std::min(dy0_disp, dy1_disp);
-    b_disp = std::max(dy0_disp, dy1_disp);
-
-    GGLSurface surface_rotated;
-    if (gr_rotation != 0) {
-        // Do not perform relatively expensive operation if not needed
-        surface_rotated.version = sizeof(surface_rotated);
-        // Skip the **(gr_rotation == 0)** || (gr_rotation == 180) check
-        // because we are under a gr_rotation != 0 conditional compilation statement
-        surface_rotated.width   = (gr_rotation == 180) ? surface->width  : surface->height;
-        surface_rotated.height  = (gr_rotation == 180) ? surface->height : surface->width;
-        surface_rotated.stride  = surface_rotated.width;
-        surface_rotated.format  = surface->format;
-        surface_rotated.data    = (GGLubyte*) malloc(surface_rotated.stride * surface_rotated.height * 4);
-        surface_ROTATION_transform((gr_surface) &surface_rotated, (const gr_surface) surface, 4);
-
-        gl->bindTexture(gl, &surface_rotated);
-    } else {
-        gl->bindTexture(gl, surface);
-    }
-
-    gl->texEnvi(gl, GGL_TEXTURE_ENV, GGL_TEXTURE_ENV_MODE, GGL_REPLACE);
-    gl->texGeni(gl, GGL_S, GGL_TEXTURE_GEN_MODE, GGL_ONE_TO_ONE);
-    gl->texGeni(gl, GGL_T, GGL_TEXTURE_GEN_MODE, GGL_ONE_TO_ONE);
-    gl->enable(gl, GGL_TEXTURE_2D);
-    gl->texCoord2i(gl, sx - l_disp, sy - t_disp);
-    gl->recti(gl, l_disp, t_disp, r_disp, b_disp);
-    gr_damage(l_disp, t_disp, r_disp, b_disp);
-    gl->disable(gl, GGL_TEXTURE_2D);
-
-    if (gr_rotation != 0)
-        free(surface_rotated.data);
-
-    if(surface->format == GGL_PIXEL_FORMAT_RGBX_8888)
-        gl->enable(gl, GGL_BLEND);
 }
 
 int gr_blit_raw(const void* data, int width, int height, int row_bytes, int dx, int dy)
@@ -526,11 +690,15 @@ int gr_blit_raw(const void* data, int width, int height, int row_bytes, int dx, 
 
     // LVGL's XRGB8888 is 0xXXRRGGBB, therefore its little-endian bytes are
     // B,G,R,X. Convert directly into minui's current draw buffer. This avoids
-    // the pixelflinger texture path, which is needlessly expensive for a
-    // completed LVGL raster buffer and was also unable to fix channel order.
+    // an intermediate texture conversion for the completed LVGL raster buffer.
     const uint8_t* src = static_cast<const uint8_t*>(data);
     const int logical_width = gr_fb_width();
     const int logical_height = gr_fb_height();
+    // TWRP: honor minui's overscan in the logical, potentially rotated viewport.
+    const bool sideways = gr_get_rotation() == GRRotation::RIGHT ||
+                          gr_get_rotation() == GRRotation::LEFT;
+    const int inset_x = sideways ? overscan_offset_y : overscan_offset_x;
+    const int inset_y = sideways ? overscan_offset_x : overscan_offset_y;
     const int target_bpp = gr_target_format == GRPixelFormat::RGB565 ? 2 : 4;
     if (gr_draw->pixel_bytes != target_bpp)
         return -1;
@@ -538,30 +706,32 @@ int gr_blit_raw(const void* data, int width, int height, int row_bytes, int dx, 
     // LVGL's B,G,R,X buffer is already in the byte order of a BGRA target.
     // Keep this common no-rotation path as a row copy. RGBX is intentionally
     // not included: TWRP's RGBX target is R,G,B,X and needs an R/B swap.
-    if (gr_target_format == GRPixelFormat::BGRA8888 && gr_rotation == 0 &&
+    if (gr_target_format == GRPixelFormat::BGRA8888 && (static_cast<int>(gr_get_rotation()) * 90) == 0 &&
         dx >= 0 && dy >= 0 && dx + width <= logical_width && dy + height <= logical_height &&
         row_bytes == width * 4) {
         for (int sy = 0; sy < height; ++sy) {
-            memcpy(gr_draw->data + (dy + sy) * gr_draw->row_bytes + dx * 4,
+            memcpy(gr_draw->data() + (dy + overscan_offset_y + sy) * gr_draw->row_bytes +
+                   (dx + overscan_offset_x) * 4,
                    src + sy * row_bytes, width * 4);
         }
-        gr_damage(dx, dy, dx + width, dy + height);
-        gr_raw_native_frame = true;
+        gr_damage(dx + overscan_offset_x, dy + overscan_offset_y,
+                  dx + overscan_offset_x + width, dy + overscan_offset_y + height);
         return 0;
     }
 
     if ((gr_target_format == GRPixelFormat::RGBA8888 ||
          gr_target_format == GRPixelFormat::RGBX8888) &&
-        gr_rotation == 0 && dx >= 0 && dy >= 0 &&
+        (static_cast<int>(gr_get_rotation()) * 90) == 0 && dx >= 0 && dy >= 0 &&
         dx + width <= logical_width && dy + height <= logical_height &&
         row_bytes == width * 4) {
         for (int sy = 0; sy < height; ++sy) {
-            uint8_t* destination = gr_draw->data +
-                    (dy + sy) * gr_draw->row_bytes + dx * 4;
+            uint8_t* destination = gr_draw->data() +
+                    (dy + overscan_offset_y + sy) * gr_draw->row_bytes +
+                   (dx + overscan_offset_x) * 4;
             raw_bgrx_to_rgbx(src + sy * row_bytes, destination, width);
         }
-        gr_damage(dx, dy, dx + width, dy + height);
-        gr_raw_native_frame = true;
+        gr_damage(dx + overscan_offset_x, dy + overscan_offset_y,
+                  dx + overscan_offset_x + width, dy + overscan_offset_y + height);
         return 0;
     }
 
@@ -569,13 +739,14 @@ int gr_blit_raw(const void* data, int width, int height, int row_bytes, int dx, 
     // pixel as a uint32_t in that case. On little-endian machines LVGL's
     // source word is [B,G,R,X]. The masks below produce the requested byte
     // order while forcing the unused/alpha byte to opaque.
-    if (target_bpp == 4 && gr_rotation == 0 &&
+    if (target_bpp == 4 && (static_cast<int>(gr_get_rotation()) * 90) == 0 &&
         dx >= 0 && dy >= 0 && dx + width <= logical_width && dy + height <= logical_height &&
         row_bytes == width * 4) {
         for (int sy = 0; sy < height; ++sy) {
             const uint32_t* sp = reinterpret_cast<const uint32_t*>(src + sy * row_bytes);
             uint32_t* dp = reinterpret_cast<uint32_t*>(
-                    gr_draw->data + (dy + sy) * gr_draw->row_bytes + dx * 4);
+                    gr_draw->data() + (dy + overscan_offset_y + sy) * gr_draw->row_bytes +
+                   (dx + overscan_offset_x) * 4);
             for (int sx = 0; sx < width; ++sx) {
                 const uint32_t pixel = sp[sx];
                 switch (gr_target_format) {
@@ -598,8 +769,8 @@ int gr_blit_raw(const void* data, int width, int height, int row_bytes, int dx, 
                 }
             }
         }
-        gr_damage(dx, dy, dx + width, dy + height);
-        gr_raw_native_frame = true;
+        gr_damage(dx + overscan_offset_x, dy + overscan_offset_y,
+                  dx + overscan_offset_x + width, dy + overscan_offset_y + height);
         return 0;
     }
 
@@ -614,13 +785,13 @@ int gr_blit_raw(const void* data, int width, int height, int row_bytes, int dx, 
             if (lx < 0 || lx >= logical_width || ly < 0 || ly >= logical_height)
                 continue;
 
-            const int px = ROTATION_X_DISP(lx, ly, gr_draw->width);
-            const int py = ROTATION_Y_DISP(lx, ly, gr_draw->height);
+            const int px = ROTATION_X_DISP(lx + inset_x, ly + inset_y, gr_draw->width);
+            const int py = ROTATION_Y_DISP(lx + inset_x, ly + inset_y, gr_draw->height);
             if (px < 0 || px >= gr_draw->width || py < 0 || py >= gr_draw->height)
                 continue;
 
             const uint8_t* sp = src + sy * row_bytes + sx * 4;
-            uint8_t* dp = gr_draw->data + py * gr_draw->row_bytes + px * target_bpp;
+            uint8_t* dp = gr_draw->data() + py * gr_draw->row_bytes + px * target_bpp;
             const uint8_t b = sp[0];
             const uint8_t g = sp[1];
             const uint8_t r = sp[2];
@@ -635,6 +806,9 @@ int gr_blit_raw(const void* data, int width, int height, int row_bytes, int dx, 
             else if (gr_target_format == GRPixelFormat::RGBA8888 ||
                      gr_target_format == GRPixelFormat::RGBX8888) {
                 dp[0] = r; dp[1] = g; dp[2] = b; dp[3] = a;
+            }
+            else if (gr_target_format == GRPixelFormat::BGRA8888) {
+                dp[0] = b; dp[1] = g; dp[2] = r; dp[3] = a;
             }
             else if (gr_target_format == GRPixelFormat::ABGR8888) {
                 dp[0] = a; dp[1] = b; dp[2] = g; dp[3] = r;
@@ -651,169 +825,20 @@ int gr_blit_raw(const void* data, int width, int height, int row_bytes, int dx, 
         }
     }
 
-    const int x0 = ROTATION_X_DISP(dx, dy, gr_draw->width);
-    const int y0 = ROTATION_Y_DISP(dx, dy, gr_draw->height);
-    const int x1 = ROTATION_X_DISP(dx + width, dy + height, gr_draw->width);
-    const int y1 = ROTATION_Y_DISP(dx + width, dy + height, gr_draw->height);
+    const int x0 = ROTATION_X_DISP(dx + inset_x, dy + inset_y, gr_draw->width);
+    const int y0 = ROTATION_Y_DISP(dx + inset_x, dy + inset_y, gr_draw->height);
+    const int x1 = ROTATION_X_DISP(dx + inset_x + width, dy + inset_y + height, gr_draw->width);
+    const int y1 = ROTATION_Y_DISP(dx + inset_x + width, dy + inset_y + height, gr_draw->height);
     gr_damage(std::min(x0, x1), std::min(y0, y1), std::max(x0, x1) + 1,
               std::max(y0, y1) + 1);
-    gr_raw_native_frame = true;
     return 0;
-}
-
-unsigned int gr_get_width(gr_surface surface) {
-    if (surface == NULL) {
-        return 0;
-    }
-    return ((GGLSurface*) surface)->width;
-}
-
-unsigned int gr_get_height(gr_surface surface) {
-    if (surface == NULL) {
-        return 0;
-    }
-    return ((GGLSurface*) surface)->height;
-}
-
-unsigned int gr_get_row_bytes(gr_surface surface) {
-    if (surface == NULL)
-        return 0;
-    return static_cast<unsigned int>(((GGLSurface*)surface)->stride * gr_draw->pixel_bytes);
-}
-
-const unsigned char* gr_get_data(gr_surface surface) {
-    if (surface == NULL)
-        return NULL;
-    return ((GGLSurface*)surface)->data;
-}
-
-void gr_flip() {
-    gr_draw = gr_backend->flip(gr_backend);
-    gr_raw_frame_done();
-    gr_reset_damage();
-    // On double buffered back ends, when we flip, we need to tell
-    // pixel flinger to draw to the other buffer
-    gr_mem_surface.data = (GGLubyte*)gr_draw->data;
-    gr_context->colorBuffer(gr_context, &gr_mem_surface);
-}
-
-static void get_memory_surface(GGLSurface* ms) {
-    ms->version = sizeof(*ms);
-    ms->width = gr_draw->width;
-    ms->height = gr_draw->height;
-    ms->stride = gr_draw->row_bytes / gr_draw->pixel_bytes;
-    ms->data = (GGLubyte*)gr_draw->data;
-    ms->format = gr_draw->format;
-}
-
-int gr_init(void)
-{
-    gr_draw = NULL;
-
-#ifdef RECOVERY_FORCE_RGB_565
-    gr_target_format = GRPixelFormat::RGB565;
-#elif defined(RECOVERY_RGBA)
-    gr_target_format = GRPixelFormat::RGBA8888;
-#elif defined(RECOVERY_RGBX)
-    gr_target_format = GRPixelFormat::RGBX8888;
-#elif defined(RECOVERY_BGRA)
-    gr_target_format = GRPixelFormat::BGRA8888;
-#elif defined(RECOVERY_ABGR)
-    gr_target_format = GRPixelFormat::ABGR8888;
-#elif defined(RECOVERY_ARGB)
-    gr_target_format = GRPixelFormat::ARGB8888;
-#else
-    gr_target_format = GRPixelFormat::UNKNOWN;
-#endif
-
-    char gr_rotation_string[PROPERTY_VALUE_MAX];
-    char default_rotation[4];
-    snprintf(default_rotation, 4, "%d", TW_ROTATION);
-    property_get("persist.twrp.rotation", gr_rotation_string, default_rotation);
-    gr_rotation = atoi(gr_rotation_string);
-    if (!(gr_rotation == 90 || gr_rotation == 180 || gr_rotation == 270))
-        gr_rotation = 0;
-
-#ifdef MSM_BSP
-    gr_backend = open_overlay();
-    if (gr_backend) {
-        gr_draw = gr_backend->init(gr_backend);
-        if (!gr_draw) {
-            gr_backend->exit(gr_backend);
-        } else
-            printf("Using overlay graphics.\n");
-    }
-#endif
-
-#ifdef HAS_DRM
-    if (!gr_backend || !gr_draw) {
-        gr_backend = open_drm();
-        gr_draw = gr_backend->init(gr_backend);
-        if (gr_draw)
-            printf("Using drm graphics.\n");
-    }
-#else
-    printf("Skipping drm graphics -- not present in build tree\n");
-#endif
-
-    if (!gr_backend || !gr_draw) {
-        gr_backend = open_fbdev();
-        gr_draw = gr_backend->init(gr_backend);
-        if (gr_draw == NULL) {
-            return -1;
-        } else
-            printf("Using fbdev graphics.\n");
-    }
-
-    overscan_offset_x = gr_draw->width * overscan_percent / 100;
-    overscan_offset_y = gr_draw->height * overscan_percent / 100;
-
-    // Set up pixelflinger
-    get_memory_surface(&gr_mem_surface);
-    gglInit(&gr_context);
-    GGLContext *gl = gr_context;
-    gl->colorBuffer(gl, &gr_mem_surface);
-
-    gl->activeTexture(gl, 0);
-    gl->enable(gl, GGL_BLEND);
-    gl->blendFunc(gl, GGL_SRC_ALPHA, GGL_ONE_MINUS_SRC_ALPHA);
-
-    gr_flip();
-    gr_flip();
-
-    return 0;
-}
-
-void gr_exit(void)
-{
-    if (gr_backend == NULL)
-        return;
-
-    minui_backend* backend = gr_backend;
-    gr_backend = NULL;
-    backend->exit(backend);
-    gr_draw = NULL;
-}
-
-int gr_fb_width(void)
-{
-    return (gr_rotation == 0 || gr_rotation == 180) ?
-            gr_draw->width  - 2 * overscan_offset_x :
-            gr_draw->height - 2 * overscan_offset_y;
-}
-
-int gr_fb_height(void)
-{
-    return (gr_rotation == 0 || gr_rotation == 180) ?
-            gr_draw->height - 2 * overscan_offset_y :
-            gr_draw->width  - 2 * overscan_offset_x;
 }
 
 bool gr_fb_physical_size(int* width_mm, int* height_mm)
 {
     if (!width_mm || !height_mm || gr_physical_width_mm <= 0 || gr_physical_height_mm <= 0)
         return false;
-    const bool upright = gr_rotation == 0 || gr_rotation == 180;
+    const bool upright = (static_cast<int>(gr_get_rotation()) * 90) == 0 || (static_cast<int>(gr_get_rotation()) * 90) == 180;
     *width_mm = upright ? gr_physical_width_mm : gr_physical_height_mm;
     *height_mm = upright ? gr_physical_height_mm : gr_physical_width_mm;
     return true;
@@ -828,14 +853,14 @@ int gr_copy_frame(void* destination, size_t capacity, int* width, int* height,
     *width = gr_draw->width;
     *height = gr_draw->height;
     *row_bytes = gr_draw->row_bytes;
-    *format = gr_pixel_format();
+    *format = gr_frame_pixel_format();
 
     const size_t frame_size = static_cast<size_t>(gr_draw->height) *
                               static_cast<size_t>(gr_draw->row_bytes);
     if (!destination || capacity < frame_size)
         return -2;
 
-    memcpy(destination, gr_draw->data, frame_size);
+    memcpy(destination, gr_draw->data(), frame_size);
     return 0;
 }
 
@@ -844,39 +869,4 @@ int gr_fb_pixel_bytes(void)
     return gr_draw ? gr_draw->pixel_bytes : 0;
 }
 
-void gr_fb_blank(bool blank)
-{
-    gr_backend->blank(gr_backend, blank);
-}
-
-int gr_get_surface(gr_surface* surface)
-{
-    GGLSurface* ms = (GGLSurface*)malloc(sizeof(GGLSurface));
-    if (!ms)    return -1;
-
-    // Allocate the data
-    get_memory_surface(ms);
-    ms->data = (GGLubyte*)malloc(ms->stride * ms->height * gr_draw->pixel_bytes);
-
-    // Now, copy the data
-    memcpy(ms->data, gr_mem_surface.data, gr_draw->width * gr_draw->height * gr_draw->pixel_bytes / 8);
-
-    *surface = (gr_surface*) ms;
-    return 0;
-}
-
-int gr_free_surface(gr_surface surface)
-{
-    if (!surface)
-        return -1;
-
-    GGLSurface* ms = (GGLSurface*) surface;
-    free(ms->data);
-    free(ms);
-    return 0;
-}
-
-void gr_write_frame_to_file(int fd)
-{
-    write(fd, gr_mem_surface.data, gr_draw->width * gr_draw->height * gr_draw->pixel_bytes / 8);
-}
+// TWRP END

@@ -102,7 +102,14 @@ struct page_state {
   std::string file_clipboard;
   bool file_clipboard_is_folder = false;
   // The rename/chmod field: which of the two, and the mode to prefill.
-  bool file_input_is_mode = false;
+  enum class file_input_mode { rename, chmod, create_folder };
+  file_input_mode file_input_kind = file_input_mode::rename;
+  bool file_hold_tip_dismissed = false;
+  uint64_t file_selection_size = 0;
+  lv_obj_t* file_create_button = nullptr;
+  lv_obj_t* file_clipboard_footer = nullptr;
+  lv_obj_t* file_input_submit = nullptr;
+  lv_obj_t* file_input_error = nullptr;
   std::string file_selection_mode;
   gui2_components::keyboard file_input_keyboard;
   lv_obj_t* file_input = nullptr;
@@ -181,6 +188,7 @@ struct page_state {
   bool decrypt_console_armed = false;
   uint64_t decrypt_last_poll_ms = 0;
   uint64_t decrypt_prompt_ms = 0;
+  uint64_t decrypt_keyboard_closing_ms = 0;
   bool decrypt_refreshing = false;
   // The attempt ran during startup's decrypt pause; the page stays until
   // startup finishes.

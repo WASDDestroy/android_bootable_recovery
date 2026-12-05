@@ -14,6 +14,7 @@
 #include "app/gui2_loop.h"
 #include "app/gui2_runtime.h"
 #include "app/screen_actions.h"
+#include "app/storage_task.h"
 #include "backend/hardware_settings.h"
 #include "backend/screen_backend.h"
 #include "components/apply_button.h"
@@ -640,7 +641,10 @@ static void navigate_back(void) {
       navigate_to(page_kind::HOME, nullptr, page_transition::POP);
     }
   } else if (page_router.current() == page_kind::FILE_INPUT) {
-    navigate_to(page_kind::FILE_ACTIONS, nullptr, page_transition::POP);
+    const bool creating = page_state.file_input_kind ==
+        gui2_pages::page_state::file_input_mode::create_folder;
+    navigate_to(creating ? page_kind::FILE_MANAGER : page_kind::FILE_ACTIONS,
+                nullptr, page_transition::POP);
   } else if (page_router.current() == page_kind::FILE_ACTIONS) {
     navigate_to(page_kind::FILE_MANAGER, nullptr, page_transition::POP);
   } else if (page_router.current() == page_kind::WIFI_PASSWORD) {
@@ -1095,7 +1099,8 @@ static void flush_hardware_settings() {
   }
 }
 
-static void create_page_scaffold(page_kind page, bool is_home, const char* title,
+static gui2_shell::page_scaffold_result create_page_scaffold(
+    page_kind page, bool is_home, const char* title,
                                  const char* summary, int bottom_reserved = 0,
                                  page_transition transition = page_transition::NONE) {
   page_sequence++;
@@ -1143,12 +1148,17 @@ static void create_page_scaffold(page_kind page, bool is_home, const char* title
   // means deleting the page leaves them behind. dismiss() takes the objects
   // with it; detach() only forgets the pointers.
   page_state.decrypt_keyboard_widget.dismiss();
+  page_state.decrypt_keyboard_closing_ms = 0;
   page_state.format_data_keyboard_widget.dismiss();
   page_state.backup_keyboard_widget.dismiss();
   page_state.restore_keyboard_widget.dismiss();
   page_state.terminal_keyboard_widget.dismiss();
   page_state.file_input_keyboard.dismiss();
   page_state.file_input = nullptr;
+  page_state.file_input_submit = nullptr;
+  page_state.file_input_error = nullptr;
+  page_state.file_create_button = nullptr;
+  page_state.file_clipboard_footer = nullptr;
   page_state.search_keyboard.dismiss();
   close_open_sort_menu(false);
   file_manager_toolbar = {};
@@ -1223,6 +1233,7 @@ static void create_page_scaffold(page_kind page, bool is_home, const char* title
   main_content = scaffold.content;
   page_summary = scaffold.summary;
   page_layer = page_host.current_page();
+  return scaffold;
 }
 
 static void show_reboot_page(page_transition transition) {
@@ -1675,6 +1686,9 @@ static void show_keyboard_settings_page(page_transition transition) {
 // user moves between them.
 static std::vector<gui2_backend::file_entry> file_manager_entries;
 static std::vector<std::string> file_manager_crumbs;
+static std::vector<std::string> file_manager_crumb_labels;
+static std::string file_manager_otg_snapshot;
+static uint64_t file_manager_otg_poll_ms;
 static const char* file_manager_crumb_text[16];
 
 static std::string file_manager_join(const std::string& directory, const std::string& name) {
@@ -1708,6 +1722,7 @@ static void open_file_actions(const gui2_backend::file_entry& entry) {
   page_state.file_selection = file_manager_join(page_state.file_manager_path, entry.name);
   page_state.file_selection_is_folder = entry.directory;
   page_state.file_selection_mode = entry.mode;
+  page_state.file_selection_size = entry.size;
   navigate_to(page_kind::FILE_ACTIONS);
 }
 
@@ -1823,11 +1838,11 @@ static void file_action_event_cb(lv_event_t* event) {
       open_file_command(strings().fm_chmod755, "chmod 755", target, nullptr, false);
       return;
     case file_action::CHMOD:
-      page_state.file_input_is_mode = true;
+      page_state.file_input_kind = gui2_pages::page_state::file_input_mode::chmod;
       navigate_to(page_kind::FILE_INPUT);
       return;
     case file_action::RENAME:
-      page_state.file_input_is_mode = false;
+      page_state.file_input_kind = gui2_pages::page_state::file_input_mode::rename;
       navigate_to(page_kind::FILE_INPUT);
       return;
     case file_action::DELETE:
@@ -1837,14 +1852,56 @@ static void file_action_event_cb(lv_event_t* event) {
 }
 
 
-// filemanagerchmod (3-4 digits) and the two rename pages (1-128 characters).
+static void sync_folder_input(lv_event_t*) {
+  const bool empty = lv_textarea_get_text(page_state.file_input)[0] == '\0';
+  if (empty)
+    lv_obj_add_state(page_state.file_input_submit, LV_STATE_DISABLED);
+  else
+    lv_obj_remove_state(page_state.file_input_submit, LV_STATE_DISABLED);
+  if (!lv_obj_is_hidden(page_state.file_input_error)) {
+    lv_obj_add_flag(page_state.file_input_error, LV_OBJ_FLAG_HIDDEN);
+    page_host.settle();
+  }
+}
+
+static void create_folder(const std::string& name) {
+  if (file_manager == nullptr || name.empty()) return;
+  using result = gui2_backend::create_folder_result;
+  const char* error = strings().fm_failed;
+  switch (file_manager->create_folder(page_state.file_manager_path, name)) {
+    case result::success:
+      page_state.file_search.clear();
+      navigate_to(page_kind::FILE_MANAGER, nullptr, page_transition::POP);
+      return;
+    case result::invalid_name:
+      error = strings().fm_invalid_folder_name;
+      break;
+    case result::exists:
+      error = strings().folder_exists;
+      break;
+    case result::failed:
+      break;
+  }
+  lv_label_set_text(page_state.file_input_error, error);
+  lv_obj_remove_flag(page_state.file_input_error, LV_OBJ_FLAG_HIDDEN);
+  page_host.settle();
+  gui2_pages::reveal_file_input_error(main_content, page_state.file_input_error,
+                                     page_state.file_input_keyboard.root(), ui.card_gap);
+}
+
+// The keyboard's Enter key and the Create button submit the same input.
 static void file_input_accept_cb(void*) {
   if (page_state.file_input == nullptr) return;
   const char* text = lv_textarea_get_text(page_state.file_input);
   const std::string value = text == nullptr ? std::string() : text;
   const std::string& target = page_state.file_selection;
 
-  if (page_state.file_input_is_mode) {
+  using mode = gui2_pages::page_state::file_input_mode;
+  if (page_state.file_input_kind == mode::create_folder) {
+    create_folder(value);
+    return;
+  }
+  if (page_state.file_input_kind == mode::chmod) {
     if (value.size() < 3 || value.size() > 4 ||
         value.find_first_not_of("0123456789") != std::string::npos)
       return;
@@ -1861,11 +1918,19 @@ static void file_input_accept_cb(void*) {
   }
 }
 
+static void file_submit_cb(lv_event_t* event) {
+  if (accept_click(event)) file_input_accept_cb(nullptr);
+}
+
 static void show_file_input_page(page_transition transition) {
-  const bool numeric = page_state.file_input_is_mode;
-  create_page_scaffold(page_kind::FILE_INPUT, false,
-                       numeric ? strings().fm_chmod : strings().fm_rename,
-                       page_state.file_selection.c_str(),
+  using mode = gui2_pages::page_state::file_input_mode;
+  const bool creating = page_state.file_input_kind == mode::create_folder;
+  const bool numeric = page_state.file_input_kind == mode::chmod;
+  const auto scaffold = create_page_scaffold(page_kind::FILE_INPUT, false,
+                       creating ? strings().fm_create_folder :
+                           numeric ? strings().fm_chmod : strings().fm_rename,
+                       creating ? page_state.file_manager_path.c_str() :
+                                  page_state.file_selection.c_str(),
                        gui2_pages::file_input_bottom_reserved(ui, numeric), transition);
 
   // Rename starts from the current name, chmod from the current bits, so the
@@ -1882,14 +1947,31 @@ static void show_file_input_page(page_transition transition) {
   options.overlay_layer = lv_layer_top();
   options.metrics = &ui;
   options.strings = &strings();
-  options.hint = numeric ? strings().fm_new_mode : strings().fm_new_name;
-  options.initial_text = initial.c_str();
+  options.hint = creating ? strings().fm_folder_name :
+                 numeric ? strings().fm_new_mode : strings().fm_new_name;
+  options.initial_text = creating ? nullptr : initial.c_str();
+  if (creating) {
+    options.submit_title = strings().fm_create;
+    options.submit_callback = file_submit_cb;
+    options.press_guard_callback = press_cancel_guard_cb;
+    if (page_summary != nullptr) {
+      lv_obj_set_width(page_summary, ui.content_width - ui_px(10));
+      lv_label_set_long_mode(page_summary, LV_LABEL_LONG_CLIP);
+    }
+  }
   options.numeric = numeric;
   options.keyboard = &page_state.file_input_keyboard;
   options.accept_callback = file_input_accept_cb;
   options.key_callback = keyboard_feedback_cb;
   const auto view = gui2_pages::build_file_input_page(options);
   page_state.file_input = view.input;
+  if (creating) {
+    page_state.file_input_submit = view.submit;
+    page_state.file_input_error = view.error;
+    lv_obj_add_event_cb(view.input, sync_folder_input, LV_EVENT_VALUE_CHANGED, nullptr);
+    lv_obj_add_state(view.submit, LV_STATE_DISABLED);
+    gui2_pages::fit_file_input_page(scaffold.heading, main_content, view, ui);
+  }
 }
 
 // ---- WLAN ----------------------------------------------------------------
@@ -2260,21 +2342,34 @@ static void show_fastbootd_page(page_transition transition) {
   poll_fastbootd_console();
 }
 
-static std::string file_actions_name;
+static bool install_filter_matches(const std::string& name);
+
+static void file_flash_cb(lv_event_t* event) {
+  if (!accept_click(event)) return;
+  gui2_backend::file_entry entry;
+  entry.name = page_state.file_selection.substr(page_state.file_selection.find_last_of('/') + 1);
+  flash_from_file_manager(entry);
+}
 
 static void show_file_actions_page(page_transition transition) {
   const size_t slash = page_state.file_selection.find_last_of('/');
-  file_actions_name = slash == std::string::npos ? page_state.file_selection
-                                                 : page_state.file_selection.substr(slash + 1);
+  const std::string name = page_state.file_selection.substr(slash + 1);
+  std::string detail = parent_path(page_state.file_selection);
+  if (!page_state.file_selection_is_folder)
+    detail += " · " + gui2_pages::file_size_text(page_state.file_selection_size);
   create_page_scaffold(page_kind::FILE_ACTIONS, false, strings().fm_choose_action,
-                       file_actions_name.c_str(), 0, transition);
+                       nullptr, 0, transition);
 
   gui2_pages::file_actions_page_options options;
   options.content = main_content;
   options.metrics = &ui;
   options.strings = &strings();
   options.is_folder = page_state.file_selection_is_folder;
-  options.can_edit = settings != nullptr && settings->get_int("tw_include_nano", 0) != 0;
+  options.name = name.c_str();
+  options.detail = detail.c_str();
+  if (!options.is_folder && install_filter_matches(name)) options.flash_callback = file_flash_cb;
+  options.can_edit = !options.is_folder && settings != nullptr &&
+      settings->get_int("tw_include_nano", 0) != 0;
   options.edit_target = &file_action_edit;
   options.callback = file_action_event_cb;
   options.press_guard_callback = press_cancel_guard_cb;
@@ -2305,6 +2400,18 @@ static void file_paste_cb(lv_event_t* event) {
   }
   page_state.file_clipboard.clear();
   open_file_command(label, command, source, &destination, false);
+}
+
+static void file_cancel_paste_cb(lv_event_t* event) {
+  if (!accept_click(event)) return;
+  page_state.file_clipboard.clear();
+  navigate_to(page_kind::FILE_MANAGER, nullptr, page_transition::NONE);
+}
+
+static void file_create_cb(lv_event_t* event) {
+  if (!accept_click(event) || file_manager == nullptr) return;
+  page_state.file_input_kind = gui2_pages::page_state::file_input_mode::create_folder;
+  navigate_to(page_kind::FILE_INPUT);
 }
 
 static gui2_pages::file_manager_page_view file_manager_view;
@@ -2347,6 +2454,7 @@ static void filter_file_entries(std::vector<gui2_backend::file_entry>* entries,
   entries->erase(std::remove_if(entries->begin(), entries->end(),
                                 [&needle](const gui2_backend::file_entry& entry) {
                                   std::string name = entry.name;
+                                  if (!entry.display_name.empty()) name += " " + entry.display_name;
                                   for (char& c : name)
                                     c = static_cast<char>(
                                         std::tolower(static_cast<unsigned char>(c)));
@@ -2503,6 +2611,36 @@ static void build_search_toolbar(gui2_pages::file_toolbar_view* view, const std:
 }
 
 
+static std::string file_manager_otg_label(
+    const std::string& path, const std::vector<gui2_backend::mount_target>& targets) {
+  const auto is_root_otg = [](const std::string& value) {
+    return gui2_backend::is_otg_path(value) && value.find('/', 1) == std::string::npos;
+  };
+  if (!is_root_otg(path)) return {};
+  const auto found = std::find_if(targets.begin(), targets.end(), [&](const auto& target) {
+    return target.mount_point == path;
+  });
+  if (found == targets.end()) return {};
+  const auto count = std::count_if(targets.begin(), targets.end(), [&](const auto& target) {
+    return is_root_otg(target.mount_point);
+  });
+  if (count <= 1) return "usb-otg";
+  // Keep disk/partition identity when more than one volume is available.
+  const auto suffix = path.find('-', path.starts_with("/usb-otg") ? 8 : 1);
+  return suffix == std::string::npos ? "usb-otg (" + path.substr(1) + ")" :
+      "usb-otg " + path.substr(suffix + 1);
+}
+
+static std::string file_manager_otg_key(const std::vector<gui2_backend::mount_target>& targets) {
+  std::vector<std::string> paths;
+  for (const auto& target : targets)
+    if (gui2_backend::is_otg_path(target.mount_point)) paths.push_back(target.mount_point);
+  std::sort(paths.begin(), paths.end());
+  std::string key;
+  for (const auto& path : paths) key += path + "\n";
+  return key;
+}
+
 // direction: 1 going deeper, -1 coming back up, 0 for a plain refresh.
 static void build_file_manager_body(int direction) {
   file_manager_entries.clear();
@@ -2516,7 +2654,22 @@ static void build_file_manager_body(int direction) {
     }
     file_manager_entries = std::move(listing.folders);
     for (auto& entry : listing.files) file_manager_entries.push_back(std::move(entry));
-    if (settings != nullptr) settings->set("tw_file_location1", page_state.file_manager_path);
+    if (settings != nullptr)
+      settings->set("tw_file_location1", page_state.file_manager_path);
+  }
+  // targets() only consumes the worker-published snapshot; never mount or
+  // probe a removable filesystem here on the GUI thread.
+  const auto targets = mount == nullptr ? std::vector<gui2_backend::mount_target>() :
+      mount->targets();
+  file_manager_otg_snapshot = file_manager_otg_key(targets);
+  if (page_state.file_manager_path == "/" && mount != nullptr) {
+    for (auto& entry : file_manager_entries)
+      if (entry.directory) entry.display_name = file_manager_otg_label("/" + entry.name, targets);
+    std::erase_if(file_manager_entries, [](const auto& entry) {
+      const bool placeholder = entry.name == "usbotg" || entry.name == "usb-otg" ||
+          entry.name == "usb_otg";
+      return entry.directory && placeholder && entry.display_name.empty();
+    });
   }
   filter_file_entries(&file_manager_entries, page_state.file_search);
 
@@ -2534,8 +2687,14 @@ static void build_file_manager_body(int direction) {
   }
   if (file_manager_crumbs.size() > std::size(file_manager_crumb_text))
     file_manager_crumbs.resize(std::size(file_manager_crumb_text));
-  for (size_t i = 0; i < file_manager_crumbs.size(); ++i)
-    file_manager_crumb_text[i] = file_manager_crumbs[i].c_str();
+  // Labels are separate from the components used by the breadcrumb callback.
+  file_manager_crumb_labels = file_manager_crumbs;
+  if (file_manager_crumb_labels.size() > 1) {
+    const auto label = file_manager_otg_label("/" + file_manager_crumbs[1], targets);
+    if (!label.empty()) file_manager_crumb_labels[1] = label;
+  }
+  for (size_t i = 0; i < file_manager_crumb_labels.size(); ++i)
+    file_manager_crumb_text[i] = file_manager_crumb_labels[i].c_str();
 
   gui2_pages::file_manager_page_options options;
   options.content = main_content;
@@ -2551,7 +2710,8 @@ static void build_file_manager_body(int direction) {
   options.entry_callback = file_manager_entry_cb;
   options.entry_long_press_callback = file_manager_entry_long_cb;
   options.crumb_parent = page_layer;
-  options.crumb_y = ui.heading_top + ui.heading_height + ui.cards_top_gap;
+  options.crumb_y = lv_obj_get_y(file_manager_toolbar.root) - gui2_pages::crumb_bar_height(ui);
+  options.hold_tip_dismissed = &page_state.file_hold_tip_dismissed;
   options.show_parent_row = page_state.file_manager_path != "/";
   options.parent_label = strings().fm_parent;
   options.parent_callback = file_manager_parent_cb;
@@ -2593,30 +2753,43 @@ static void show_file_manager_page(page_transition transition) {
         settings == nullptr ? "/" : settings->get_string("tw_file_location1", "/");
   if (page_state.file_manager_path.empty()) page_state.file_manager_path = "/";
 
-  // Holding a row reaches every action, so the floating button is only
-  // needed as the place to paste into.
   const bool pasting = !page_state.file_clipboard.empty();
-  const int bottom_reserved =
-      pasting ? ui.nav_height + single_line_card_height() + ui.cards_top_gap * 2 : 0;
-  // No subtitle: the trail right below it already says where we are.
-  create_page_scaffold(page_kind::FILE_MANAGER, false, strings().file_manager_title, "",
-                       bottom_reserved, transition);
-  // The list starts below the fixed trail instead of scrolling under it.
-  // Straight from the metrics: the box has not been laid out yet, so asking it
-  // for its height here gives zero.
+  const int bottom_reserved = pasting ? gui2_core::navigation_safe_area() + single_line_card_height() +
+      ui.text_font->line_height + ui.status_font->line_height + ui.card_gap * 3 : 0;
+  const auto scaffold = create_page_scaffold(page_kind::FILE_MANAGER, false,
+      strings().file_manager_title, nullptr, bottom_reserved, transition);
+  lv_obj_update_layout(main_content);
+  int scroll_top = lv_obj_get_y(main_content);
+  if (file_manager != nullptr)
+    scroll_top = gui2_pages::add_file_manager_create(&page_state.file_create_button,
+        scaffold.heading, page_layer, ui, strings().fm_create_short, scroll_top,
+        file_create_cb, press_cancel_guard_cb);
   const int bar = gui2_pages::crumb_bar_height(ui);
   const int toolbar = gui2_pages::file_toolbar_height(ui);
-  const int scroll_top = ui.heading_top + ui.heading_height + ui.cards_top_gap;
   lv_obj_set_pos(main_content, 0, scroll_top + bar + toolbar);
   lv_obj_set_height(main_content,
                     std::max(1, ui.height - ui.status_height - scroll_top - bar - toolbar));
   file_manager_view = {};
   build_search_toolbar(&file_manager_toolbar, page_state.file_search, true, scroll_top + bar);
+  if (pasting) {
+    const auto& source = page_state.file_clipboard;
+    const std::string name = source.substr(source.find_last_of('/') + 1);
+    const std::string title = format_text(page_state.file_clipboard_move ?
+        strings().fm_move_pending : strings().fm_copy_pending, name);
+    const std::string origin = parent_path(source);
+    gui2_pages::file_clipboard_options options;
+    options.parent = page_layer;
+    options.metrics = &ui;
+    options.strings = &strings();
+    options.title = title.c_str();
+    options.source = origin.c_str();
+    options.cancel_callback = file_cancel_paste_cb;
+    options.paste_callback = file_paste_cb;
+    options.guard = press_cancel_guard_cb;
+    page_state.file_clipboard_footer = gui2_pages::build_file_clipboard(options);
+  }
+  lv_obj_update_layout(page_layer);
   build_file_manager_body(0);
-
-  if (pasting)
-    gui2_components::create_apply_button(page_layer, ui, file_paste_cb, strings().fm_destination,
-                                         press_cancel_guard_cb);
 }
 
 
@@ -3756,6 +3929,8 @@ static void format_data_slide_confirmed(void*) {
 static void decrypt_attempt(const std::string& password) {
   if (decrypt == nullptr || password.empty() || !decrypt->start(password)) return;
   page_state.decrypt_refreshing = false;
+  if (decrypt->kind() == gui2_backend::lock_kind::PIN && page_state.decrypt_input != nullptr)
+    lv_obj_add_state(page_state.decrypt_input, LV_STATE_DISABLED);
   if (page_state.decrypt_status != nullptr) {
     lv_label_set_text(page_state.decrypt_status, strings().decrypting);
     lv_obj_set_style_text_color(page_state.decrypt_status, ui.primary_text, LV_PART_MAIN);
@@ -3772,6 +3947,29 @@ static void poll_decrypt_console(void) {
 static void refresh_decrypt_progress(void) {
   if (decrypt == nullptr || page_state.decrypt_during_startup) return;
   const auto state = decrypt->state();
+  if (page_router.current() == page_kind::DECRYPT &&
+      decrypt->kind() == gui2_backend::lock_kind::PIN) {
+    if (state == gui2_backend::decrypt_state::DONE) {
+      if (page_state.decrypt_keyboard_closing_ms == 0) {
+        page_state.decrypt_keyboard_closing_ms = std::max<uint64_t>(1, monotonic_ms());
+        lv_label_set_text(page_state.decrypt_status, strings().decrypt_complete);
+        page_state.decrypt_keyboard_widget.hide(true);
+        return;
+      }
+      if (monotonic_ms() - page_state.decrypt_keyboard_closing_ms < 180) return;
+    } else if (state == gui2_backend::decrypt_state::FAILED) {
+      decrypt->acknowledge();
+      page_state.decrypt_prompt_ms = 0;
+      page_state.decrypt_failed = true;
+      if (page_state.decrypt_input != nullptr) {
+        lv_obj_remove_state(page_state.decrypt_input, LV_STATE_DISABLED);
+        lv_textarea_set_text(page_state.decrypt_input, "");
+      }
+      lv_label_set_text(page_state.decrypt_status, strings().decrypt_failed);
+      lv_obj_set_style_text_color(page_state.decrypt_status, ui.danger, LV_PART_MAIN);
+      return;
+    }
+  }
 
   gui2_pages::operation_status progress;
   progress.total = 0;  // the attempt cannot report how far along it is
@@ -3858,13 +4056,12 @@ static void decrypt_pattern_dot(void*) {
   if (hardware != nullptr) hardware->vibrate(gui2_backend::haptic_channel::BUTTON);
 }
 
-// The keyboard goes away before the attempt starts, so the progress the page
-// switches to is not left sitting behind it.
 static void decrypt_accept_cb(void*) {
   lv_obj_t* input = page_state.decrypt_input;
   if (input == nullptr) return;
   const char* text = lv_textarea_get_text(input);
-  page_state.decrypt_keyboard_widget.hide();
+  if (decrypt == nullptr || decrypt->kind() != gui2_backend::lock_kind::PIN)
+    page_state.decrypt_keyboard_widget.hide();
   decrypt_attempt(text == nullptr ? std::string() : std::string(text));
 }
 
@@ -3998,7 +4195,8 @@ static void backup_select_storage_cb(lv_event_t* event) {
 
 // "Refresh Sizes" runs refreshsizes and comes back to the page it was on.
 static void backup_refresh_sizes_cb(lv_event_t* event) {
-  if (lv_event_get_code(event) != LV_EVENT_CLICKED || !accept_click(event) || tools == nullptr)
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED || !accept_click(event) || tools == nullptr ||
+      page_router.current() != page_kind::BACKUP)
     return;
   page_state.backup_name = textarea_text(page_state.backup_view.name_input);
   tool_request request;
@@ -4006,10 +4204,10 @@ static void backup_refresh_sizes_cb(lv_event_t* event) {
   request.title = strings().refresh_sizes_button;
   request.running = strings().refreshing_sizes;
   request.done = strings().refresh_sizes_done;
-  request.back = { page_router.current() };
-  request.after = { page_router.current() };
-  tool_job_request = request;
+  request.back = { page_kind::BACKUP };
+  request.after = { page_kind::BACKUP };
   if (!tools->start(request.job, request.target, request.value)) return;
+  tool_job_request = request;
   navigate_to(page_kind::TOOL_PROGRESS, nullptr, page_transition::PUSH);
 }
 
@@ -4080,6 +4278,28 @@ static bool mount_pending = false;
 static std::string pending_mount_path;
 static std::string pending_mount_name;
 static bool pending_mount_wanted = false;
+static gui2_app::storage_task mount_task;
+static bool storage_select_pending = false;
+static std::string storage_error;
+static lv_obj_t* storage_busy_overlay = nullptr;
+
+static void show_storage_busy(const std::string& message) {
+  storage_busy_overlay = lv_obj_create(lv_layer_top());
+  lv_obj_set_size(storage_busy_overlay, ui.width, ui.height);
+  lv_obj_set_pos(storage_busy_overlay, 0, 0);
+  lv_obj_set_style_bg_color(storage_busy_overlay, ui.scrim, LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(storage_busy_overlay, LV_OPA_70, LV_PART_MAIN);
+  lv_obj_set_style_border_width(storage_busy_overlay, 0, LV_PART_MAIN);
+  gui2_core::disable_scrolling(storage_busy_overlay);
+  lv_obj_set_clickable(storage_busy_overlay, true);
+  lv_obj_t* label = lv_label_create(storage_busy_overlay);
+  lv_label_set_text(label, message.c_str());
+  lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(label, ui.content_width);
+  lv_obj_set_style_text_font(label, ui.text_font, LV_PART_MAIN);
+  lv_obj_set_style_text_color(label, ui.primary_text, LV_PART_MAIN);
+  lv_obj_center(label);
+}
 
 static void refresh_mount_rows() {
   if (page_router.current() != page_kind::MOUNT) return;
@@ -4110,21 +4330,33 @@ static void refresh_mount_rows() {
   lv_obj_scroll_to_y(main_content, scroll, LV_ANIM_OFF);
 }
 
-static void complete_mount_request(lv_timer_t* timer) {
-  lv_timer_delete(timer);
-  const bool ok = mount != nullptr && mount->set_mounted(pending_mount_path, pending_mount_wanted);
+static void complete_mount_request() {
+  bool ok = false;
+  if (!mount_pending || !mount_task.take_result(&ok)) return;
+  if (storage_busy_overlay != nullptr) lv_obj_delete(storage_busy_overlay);
+  storage_busy_overlay = nullptr;
+  mount_pending = false;
+  if (storage_select_pending) {
+    storage_select_pending = false;
+    storage_error = ok ? std::string() : strings().fm_failed;
+    navigate_to(ok ? page_state.select_storage_back : page_kind::SELECT_STORAGE,
+                nullptr, ok ? page_transition::POP : page_transition::REPLACE);
+    return;
+  }
   mount_feedback = std::string(pending_mount_wanted
                                   ? (ok ? strings().mount_done : strings().mount_failed)
                                   : (ok ? strings().unmount_done : strings().unmount_failed)) +
                    ": " + pending_mount_name;
   mount_feedback_failed = !ok;
   mount_feedback_finished_ms = lv_tick_get();
-  mount_pending = false;
-  // Even a failed unmount may have changed child mounts; use the backend's
-  // actual state instead of keeping the pre-operation checkbox snapshot.
-  if (mount != nullptr) mount_targets = mount->targets();
-  refresh_mount_rows();
-  storage_snapshot = current_storage_snapshot();
+  // Hotplug may have changed the target count or order while the worker ran.
+  // Rebuild rows and their indices together from the published snapshot.
+  if (page_router.current() == page_kind::MOUNT) {
+    const int scroll = lv_obj_get_scroll_y(main_content);
+    navigate_to(page_kind::MOUNT, nullptr, page_transition::REPLACE);
+    lv_obj_update_layout(main_content);
+    lv_obj_scroll_to_y(main_content, scroll, LV_ANIM_OFF);
+  }
   if (ok && pending_mount_wanted && pending_mount_path == "/data" && data_locked()) {
     decrypt->select_user();
     page_state.decrypt_failed = false;
@@ -4167,11 +4399,10 @@ static void mount_event_cb(lv_event_t* event) {
                    ": " + pending_mount_name;
   if (hardware != nullptr) hardware->vibrate(gui2_backend::haptic_channel::BUTTON);
   refresh_mount_rows();
-  // Paint the notice before running the synchronous partition manager. Keep
-  // partition operations on the GUI thread, alongside hotplug processing.
-  lv_refr_now(nullptr);
-  lv_timer_t* timer = lv_timer_create(complete_mount_request, 50, nullptr);
-  lv_timer_set_repeat_count(timer, 1);
+  show_storage_busy(mount_feedback);
+  mount_task.start([backend = mount, path = pending_mount_path, wanted] {
+    return backend->set_mounted(path, wanted);
+  });
 }
 
 static gui2_pages::backup_page_options backup_partition_options() {
@@ -4413,6 +4644,7 @@ static void show_restore_list_page(page_transition transition) {
   create_page_scaffold(page_kind::RESTORE_LIST, false, strings().restore_title,
                        "", 0, transition);
 
+  lv_obj_set_scrollbar_mode(main_content, LV_SCROLLBAR_MODE_OFF);
   restore_backups = restore == nullptr ? std::vector<gui2_backend::restore_backup>()
                                        : restore->backups();
 
@@ -4652,10 +4884,11 @@ static void refresh_tool_progress(void) {
     case gui2_backend::tool_state::DONE:
       progress.state = gui2_pages::operation_state::DONE;
       break;
+    case gui2_backend::tool_state::IDLE:
     case gui2_backend::tool_state::FAILED:
       progress.state = gui2_pages::operation_state::FAILED;
       break;
-    default:
+    case gui2_backend::tool_state::RUNNING:
       progress.state = gui2_pages::operation_state::RUNNING;
       break;
   }
@@ -5052,7 +5285,6 @@ static constexpr int kMountUsbStorageTarget = -5;
 static std::vector<gui2_backend::storage_device> storage_devices;
 static std::string mount_storage_name;
 static std::string mount_storage_free;
-static std::string storage_error;
 static uint64_t storage_last_poll_ms = 0;
 
 static std::string current_storage_snapshot() {
@@ -5160,13 +5392,13 @@ static void storage_select_event_cb(lv_event_t* event) {
   const auto* index = static_cast<const int*>(lv_event_get_user_data(event));
   if (index == nullptr || *index < 0 || static_cast<size_t>(*index) >= storage_devices.size())
     return;
-  if (!mount->select_storage(storage_devices[*index].path)) {
-    storage_error = strings().fm_failed;
-    navigate_to(page_kind::SELECT_STORAGE, nullptr, page_transition::REPLACE);
-    return;
-  }
-  storage_error.clear();
-  navigate_to(page_state.select_storage_back, nullptr, page_transition::POP);
+  if (mount_pending) return;
+  mount_pending = true;
+  storage_select_pending = true;
+  show_storage_busy(std::string(strings().mount_running) + ": " + storage_devices[*index].name);
+  mount_task.start([backend = mount, path = storage_devices[*index].path] {
+    return backend->select_storage(path);
+  });
 }
 
 static void show_select_storage_page(page_transition transition) {
@@ -5777,7 +6009,6 @@ static std::string splash_device;
 static bool shell_ready = false;
 static bool startup_language_known = false;
 static bool startup_failed = false;
-static bool startup_input_rescanned = false;
 static uint64_t startup_last_poll_ms = 0;
 static uint64_t splash_started_ms = 0;
 static bool splash_dismiss_pending = false;
@@ -5924,13 +6155,7 @@ static void poll_startup(uint64_t now_ms) {
     return;
   }
 
-  // Touch comes from a vendor module loaded with the fstab; minui would take up
-  // to two seconds to notice it.
-  if (!startup_input_rescanned && status.step > gui2_backend::startup_step::PARTITIONS) {
-    ev_exit();
-    ev_init();
-    startup_input_rescanned = true;
-  }
+  // TWRP: minui inotify discovers vendor input nodes without restarting input.
 
   if (!startup_language_known && status.step > gui2_backend::startup_step::SETTINGS) {
     current_language = language_from_code(settings->get_string("tw_language", "en"));
@@ -6121,6 +6346,11 @@ static void show_system_read_only_page(page_transition transition) {
 }
 
 static void shutdown_gui2() {
+  mount_task.join();
+  mount_pending = false;
+  storage_select_pending = false;
+  if (storage_busy_overlay != nullptr) lv_obj_delete(storage_busy_overlay);
+  storage_busy_overlay = nullptr;
   if (background != nullptr) background->stop();
   flush_hardware_settings();
   if (hardware != nullptr) {
@@ -6236,7 +6466,8 @@ static void gui2_loop_tick(void*, uint64_t now_ms) {
   // The legacy page loop runs whenever a page is up, which during startup is
   // only while it waits on one.
   if (background != nullptr) background->poll();
-  refresh_partition_list();
+  complete_mount_request();
+  if (!mount_pending) refresh_partition_list();
   const auto storage_page = page_router.current();
   if (!mount_pending && !mount_feedback.empty() &&
       lv_tick_elaps(mount_feedback_finished_ms) >= 3000) {
@@ -6254,7 +6485,7 @@ static void gui2_loop_tick(void*, uint64_t now_ms) {
       lv_obj_scroll_to_y(main_content, scroll, LV_ANIM_OFF);
     }
   }
-  poll_cli_command();
+  if (!mount_pending) poll_cli_command();
   advance_wheel_scroll(now_ms);
   screen_feedback.update(now_ms);
   if (page_state.console.body != nullptr && now_ms - page_state.console_last_poll_ms >= 100) {
@@ -6268,6 +6499,22 @@ static void gui2_loop_tick(void*, uint64_t now_ms) {
     refresh_install_progress();
   }
   poll_wifi(now_ms);
+  // A first subscription can initially be empty; consume the eventual worker
+  // snapshot and hotplug changes without recreating the search field/keyboard.
+  if (!mount_pending && mount != nullptr &&
+      page_router.current() == page_kind::FILE_MANAGER &&
+      now_ms - file_manager_otg_poll_ms >= 500) {
+    file_manager_otg_poll_ms = now_ms;
+    const auto key = file_manager_otg_key(mount->targets());
+    if (key != file_manager_otg_snapshot) {
+      const int scroll = main_content == nullptr ? 0 : lv_obj_get_scroll_y(main_content);
+      clear_file_manager_view();
+      build_file_manager_body(0);
+      page_host.settle();
+      lv_obj_update_layout(main_content);
+      lv_obj_scroll_to_y(main_content, scroll, LV_ANIM_OFF);
+    }
+  }
   if (page_state.fastbootd_console.body != nullptr &&
       now_ms - page_state.fastbootd_last_poll_ms >= 100) {
     page_state.fastbootd_last_poll_ms = now_ms;
@@ -6299,7 +6546,6 @@ static void gui2_loop_tick(void*, uint64_t now_ms) {
       page_router.current() == page_kind::DECRYPT) {
     const auto state = decrypt == nullptr ? gui2_backend::decrypt_state::IDLE : decrypt->state();
     if (state != gui2_backend::decrypt_state::RUNNING) {
-      page_state.decrypt_prompt_ms = 0;
       refresh_decrypt_progress();
     }
   }
@@ -6330,7 +6576,7 @@ static bool input_locked(void) {
 static void gui2_loop_key_action(void*, gui2_key_action key_action) {
   if (!shell_ready) return;
   if ((key_action == gui2_key_action::BACK || key_action == gui2_key_action::HOME) &&
-      input_locked())
+      (input_locked() || mount_pending))
     return;
   if (key_action == gui2_key_action::SCREENSHOT) {
     close_quick_menu();
@@ -6361,7 +6607,7 @@ static bool terminal_has_focus(void) {
 // Route character input to the terminal or the active field
 // the on-screen keyboard is typing into.
 static void gui2_loop_char(void*, int ch) {
-  if (!shell_ready || input_locked()) return;
+  if (!shell_ready || input_locked() || mount_pending) return;
   if (terminal_has_focus()) {
     terminal->send_char(ch);
     return;
@@ -6370,7 +6616,7 @@ static void gui2_loop_char(void*, int ch) {
 }
 
 static void gui2_loop_key(void*, int key_code) {
-  if (!shell_ready || input_locked()) return;
+  if (!shell_ready || input_locked() || mount_pending) return;
   if (terminal_has_focus()) {
     terminal->send_key(key_code);
     return;
@@ -6382,7 +6628,7 @@ static void gui2_loop_key(void*, int key_code) {
 }
 
 static void gui2_loop_wheel(void*, int wheel) {
-  if (!shell_ready || main_content == nullptr || quick_menu_input_active() ||
+  if (!shell_ready || mount_pending || main_content == nullptr || quick_menu_input_active() ||
       pointer_indev == nullptr)
     return;
   lv_point_t point;
@@ -6414,9 +6660,14 @@ static void gui2_loop_after_present(void*, bool presented) {
 
 static void gui2_loop_before_render(void*) {
   if (!shell_ready) return;
+  status_controller.refresh_if_requested();
   rendered_install_page = page_router.current() == page_kind::INSTALL_PROGRESS;
   rendered_decrypt_page = page_router.current() == page_kind::DECRYPT_PROGRESS;
   rendered_page_sequence = page_sequence;
+}
+
+void gui2_notify_battery_changed(int capacity, bool charging) {
+  status_controller.set_battery_status({capacity, charging});
 }
 
 int gui2_start(const gui2_context* context) {
@@ -6448,7 +6699,6 @@ int gui2_start(const gui2_context* context) {
   pending_language = current_language;
   startup_language_known = startup == nullptr;
   gui2_console::set_language(current_language);
-  startup_input_rescanned = startup == nullptr;
   startup_failed = false;
   shell_ready = false;
   reboot_requested = false;
