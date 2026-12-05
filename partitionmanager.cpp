@@ -3625,12 +3625,14 @@ bool TWPartitionManager::UnmapSuperDevices() {
   bool has_snapshot_update = false;
   if (android::base::GetBoolProperty("ro.virtual_ab.enabled", false)) {
     snapshots = android::snapshot::SnapshotManager::NewForFirstStageMount();
-    ota_metadata = snapshots->EnsureMetadataMounted();
-    has_snapshot_update = ota_metadata && ota_metadata->HasDevice() &&
-                          snapshots->GetUpdateState() != android::snapshot::UpdateState::None;
-    if (has_snapshot_update && !snapshots->UnmapAllPartitionsInRecovery()) {
-      LOGERR("Unable to unmap snapshot partitions for the booted slot\n");
-      return false;
+    if (snapshots) {
+      ota_metadata = snapshots->EnsureMetadataMounted();
+      has_snapshot_update = ota_metadata && ota_metadata->HasDevice() &&
+                            snapshots->GetUpdateState() != android::snapshot::UpdateState::None;
+      if (has_snapshot_update && !snapshots->UnmapAllSnapshots()) {
+        LOGERR("Unable to unmap snapshot partitions for the booted slot\n");
+        return false;
+      }
     }
   }
 
@@ -3675,7 +3677,7 @@ bool TWPartitionManager::UnmapSuperDevices() {
           })) {
         continue;
       }
-      if (!snapshots->UnmapUpdateSnapshotIfExists(name)) {
+      if (!snapshots->UnmapUpdateSnapshot(name)) {
         LOGERR("Unable to unmap recorded snapshot for %s\n", name.c_str());
         return false;
       }
