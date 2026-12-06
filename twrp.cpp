@@ -284,7 +284,7 @@ static void ProcessRecoveryMode(const bool skip_decryption, startup_hooks* hooks
 
   // Check if system has never been changed
   TWPartition* sys = PartitionManager.FindPartitionByPath(TWPartitionManager::GetAndroidRootPath());
-  TWPartition* ven = PartitionManager.FindPartitionByPath("/vendor");
+  TWPartition* ven = PartitionManager.FindPartitionByPath(TWPartitionManager::GetVendorRootPath());
   if (sys) {
     if (sys->GetSuperStatus()) {
 #ifdef TW_INCLUDE_CRYPTO
@@ -355,10 +355,10 @@ static bool run_fastboot_startup(startup_hooks* hooks) {
 	}
 #ifdef TW_LOAD_VENDOR_MODULES
 	std::vector<std::string> prepareParts = {
-		"/system_root",
-		"/vendor",
+		TWPartitionManager::GetAndroidRootPath(),
+		TWPartitionManager::GetVendorRootPath(),
 		"/vendor_dlkm",
-		"/odm"
+		TWPartitionManager::GetOdmRootPath()
 	};
 	for (auto& preparePart : prepareParts) {
 		TWPartition *part = PartitionManager.FindPartitionByPath(preparePart);

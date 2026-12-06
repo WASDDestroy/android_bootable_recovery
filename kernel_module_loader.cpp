@@ -24,6 +24,16 @@
 
 namespace fs = std::filesystem;
 
+static std::string TmpfsModuleDir(const fs::path& module_dir) {
+  const fs::path vendor_root = TWPartitionManager::GetVendorRootPath();
+  if (module_dir == vendor_root) return "/tmp/vendor";
+  const fs::path rel = module_dir.lexically_relative(vendor_root);
+  if (!rel.empty() && rel != "." && rel.native().front() != '.') {
+    return fs::path("/tmp/vendor") / rel;
+  }
+  return fs::path("/tmp") / module_dir.relative_path();
+}
+
 BootMode KernelModuleLoader::GetBootMode() {
   std::string force_normal_boot;
   std::string twrpfastboot;
@@ -57,6 +67,12 @@ bool KernelModuleLoader::LoadVendorModules() {
     kVendorModuleDir,
     kVendorModuleDir / "1.1",
   };
+  const fs::path vendor_root_module_dir =
+      fs::path(TWPartitionManager::GetVendorRootPath()) / "lib/modules";
+  std::vector mounted_vendor_module_dirs = {
+    vendor_root_module_dir,
+    vendor_root_module_dir / "1.1",
+  };
   std::vector ramdisk_module_dirs = { kVendorBootModuleDir };
 
   if (std::string kernel_version = android::base::GetProperty("ro.kernel.version", "");
@@ -66,6 +82,7 @@ bool KernelModuleLoader::LoadVendorModules() {
     const auto gki = std::format("{}-gki", kernel_version);
     ramdisk_module_dirs.push_back(kVendorBootModuleDir / gki);
     vendor_module_dirs.push_back(kVendorModuleDir / gki);
+    mounted_vendor_module_dirs.push_back(vendor_root_module_dir / gki);
 #endif
   } else {
     LOGERR("Unable to query kernel for version info\n");
@@ -92,9 +109,9 @@ bool KernelModuleLoader::LoadVendorModules() {
       break;
   }
 
-  TWPartition* ven = PartitionManager.FindPartitionByPath("/vendor");
+  TWPartition* ven = PartitionManager.FindPartitionByPath(TWPartitionManager::GetVendorRootPath());
   TWPartition* ven_dlkm = PartitionManager.FindPartitionByPath("/vendor_dlkm");
-  TWPartition* odm = PartitionManager.FindPartitionByPath("/odm");
+  TWPartition* odm = PartitionManager.FindPartitionByPath(TWPartitionManager::GetOdmRootPath());
   TWPartition* system =
       PartitionManager.FindPartitionByPath(PartitionManager.GetAndroidRootPath());
   TWPartition* system_ext = PartitionManager.FindPartitionByPath("/system_ext");
@@ -132,7 +149,7 @@ bool KernelModuleLoader::LoadVendorModules() {
   if (cache_runtime && TWFunc::ExecCmd("/system/bin/sh /system/bin/cache-device-runtime.sh") != 0)
     LOGINFO("Optional device runtime cache preparation failed\n");
 
-  for (const auto& module_dir : vendor_module_dirs) TryAndLoadModules(module_dir, true);
+  for (const auto& module_dir : mounted_vendor_module_dirs) TryAndLoadModules(module_dir, true);
 
   TryAndLoadModules(std::string(kVendorDlkmModuleDir), true);
 
@@ -156,7 +173,7 @@ bool KernelModuleLoader::LoadVendorModules() {
 
 bool KernelModuleLoader::TryAndLoadModules(std::string module_dir, const bool vendor_is_mounted) {
   LOGINFO("Checking directory: %s\n", module_dir.c_str());
-  const std::string dest_module_dir = fs::path("/tmp") / fs::path(module_dir).relative_path();
+  const std::string dest_module_dir = TmpfsModuleDir(module_dir);
   TWFunc::RecursiveMkdir(dest_module_dir);
   if (!CopyModulesToTmpfs(module_dir)) {
     LOGINFO("Unable to copy modules from %s\n", module_dir.c_str());
@@ -171,7 +188,7 @@ bool KernelModuleLoader::TryAndLoadModules(std::string module_dir, const bool ve
   if (mount(dest_module_dir.c_str(), module_dir.c_str(), nullptr, MS_BIND, nullptr) == 0) {
     Modprobe modprobe({ module_dir }, "modules.load.twrp", false);
     const bool loaded = modprobe.LoadListedModules(false);
-    PartitionManager.UnmountByPath(module_dir, false, MNT_DETACH);
+    umount2(module_dir.c_str(), MNT_DETACH);
     LOGINFO("libmodprobe processed %d modules from %s\n", modprobe.GetModuleCount(),
             module_dir.c_str());
     return loaded;
@@ -254,7 +271,7 @@ bool KernelModuleLoader::WriteModuleList(const std::string& module_dir) {
 }
 
 bool KernelModuleLoader::CopyModulesToTmpfs(const std::string& module_dir) {
-  const auto ramdisk_dir = fs::path("/tmp") / fs::path(module_dir).relative_path();
+  const auto ramdisk_dir = fs::path(TmpfsModuleDir(module_dir));
   std::error_code ec;
 
   /* Remove stale regular files left from a previous run. A missing

@@ -127,6 +127,13 @@ bool TWPartitionManager::MatchesPath(const TWPartition* p, const std::string& pa
          || (!p->symlink_mount_point_.empty() && p->symlink_mount_point_ == path);
 }
 
+static std::string NormalizeMountPath(const std::string& path) {
+  if (path == "/system") return TWPartitionManager::GetAndroidRootPath();
+  if (path == "/vendor") return TWPartitionManager::GetVendorRootPath();
+  if (path == "/odm") return TWPartitionManager::GetOdmRootPath();
+  return path;
+}
+
 TWPartitionManager::TWPartitionManager() {
   mtp_was_enabled = false;
   mtp_write_fd = -1;
@@ -175,10 +182,10 @@ static void ResetPropFromPartition(const std::string& prop, const std::string& d
                                    const TWPartition* odm) {
   bool prop_on_odm = false, prop_on_vendor = false;
   std::string prop_value;
-  if (odm && OverrideProp(prop, "/odm", "etc/build.prop", prop_value) == 0) {
+  if (odm && OverrideProp(prop, odm->GetMountPoint(), "etc/build.prop", prop_value) == 0) {
     prop_on_odm = true;
   }
-  if (ven && OverrideProp(prop, "/vendor", "build.prop", prop_value) == 0) {
+  if (ven && OverrideProp(prop, ven->GetMountPoint(), "build.prop", prop_value) == 0) {
     prop_on_vendor = true;
   }
   if (!prop_on_odm && !prop_on_vendor && !def.empty()) {
@@ -256,8 +263,8 @@ static void ProcessResetProps(const TWPartition* ven, const TWPartition* odm) {
   ResetPropFromPartition("external_storage.sdcardfs.enabled", "", ven, odm);
 }
 
-static std::string KmVerFromManifest(std::string ver) {
-  TWFunc::GetServiceFromManifest("/vendor", "android.hardware.keymaster", ver);
+static std::string KmVerFromManifest(const std::string& basepath, std::string ver) {
+  TWFunc::GetServiceFromManifest(basepath, "android.hardware.keymaster", ver);
   if (ver.find('4') != std::string::npos) {
     ver = "4.x";
   }
@@ -268,7 +275,7 @@ static void ProcessKeymasterVersion(const TWPartition* ven, const bool display_e
   // Fetch the Keymaster Service version to be started
   std::string version;
 #ifndef TW_FORCE_KEYMASTER_VER
-  version = KmVerFromManifest(version);
+  version = KmVerFromManifest(TWPartitionManager::GetVendorRootPath(), version);
 
   /* If we are unable to get the version from device vendor then
       * set the version from the keymaster_ver prop if set
@@ -282,7 +289,7 @@ static void ProcessKeymasterVersion(const TWPartition* ven, const bool display_e
     if (version.empty()) {
       LOGINFO(
           "Keymaster_Ver::Unable to find vendor manifest on the device, and no default value set. Checking the ramdisk manifest\n");
-      version = KmVerFromManifest(version);
+      version = KmVerFromManifest("/vendor", version);
     } else {
       LOGINFO(
           "Keymaster_Ver::Unable to find vendor manifest on the device. Setting to default value.\n");
@@ -389,9 +396,17 @@ bool TWPartitionManager::ProcessFstabFile(const std::string& fstab_filename,
         entry.fs_type + ' ' + entry.raw_mnt_flags + ' ' + entry.raw_fsmgr_flags;
     TWPartition* additional_entry = nullptr;
     if (!parse_userdata) {
-      const std::string mount_point = TWPartition::IsFileSystem(entry.fs_type) &&
-          (entry.mount_point == "/" || entry.mount_point == "/system" ||
-           entry.mount_point == "/system_root") ? GetAndroidRootPath() : entry.mount_point;
+      std::string mount_point = entry.mount_point;
+      if (TWPartition::IsFileSystem(entry.fs_type)) {
+        if (entry.mount_point == "/" || entry.mount_point == "/system" ||
+            entry.mount_point == "/system_root") {
+          mount_point = GetAndroidRootPath();
+        } else if (entry.mount_point == "/vendor" || entry.mount_point == "/vendor_root") {
+          mount_point = GetVendorRootPath();
+        } else if (entry.mount_point == "/odm" || entry.mount_point == "/odm_root") {
+          mount_point = GetOdmRootPath();
+        }
+      }
       const auto staged = std::find_if(pending.begin(), pending.end(), [&](const auto& partition) {
         return partition->mount_point_ == mount_point;
       });
@@ -453,8 +468,8 @@ int TWPartitionManager::ProcessFstab(std::string fstab_filename, const bool disp
   if (!ProcessFstabFile(fstab_filename, false, display_error, twrp_flags)) return false;
   AddRemainingTwrpFlags(twrp_flags, display_error);
 
-  TWPartition* ven = FindPartitionByPath("/vendor");
-  TWPartition* odm = FindPartitionByPath("/odm");
+  TWPartition* ven = FindPartitionByPath(GetVendorRootPath());
+  TWPartition* odm = FindPartitionByPath(GetOdmRootPath());
 
   if (recovery_mode) {
     if (ven) ven->Mount(display_error);
@@ -469,8 +484,8 @@ int TWPartitionManager::ProcessFstab(std::string fstab_filename, const bool disp
     // Vendor fstab pass: replaces the /data and /metadata entries.
     if (FetchAdditionalFstab(&fstab_filename)) {
       if (!ProcessFstabFile(fstab_filename, true, display_error, twrp_flags)) return false;
-      ven = FindPartitionByPath("/vendor");
-      odm = FindPartitionByPath("/odm");
+      ven = FindPartitionByPath(GetVendorRootPath());
+      odm = FindPartitionByPath(GetOdmRootPath());
     }
 #endif
 
@@ -502,7 +517,7 @@ bool TWPartitionManager::SetupFstabPartitions(const bool display_error) {
   LOGINFO("Apex is disabled in this build\n");
 #else
   TWPartition* sys = FindPartitionByPath(GetAndroidRootPath());
-  TWPartition* ven = FindPartitionByPath("/vendor");
+  TWPartition* ven = FindPartitionByPath(GetVendorRootPath());
   if (sys) {
     if (sys->GetSuperStatus()) {
       sys->Mount(display_error);
@@ -819,7 +834,7 @@ int TWPartitionManager::MountByPath(const std::string& Path, const bool display_
   twrp_operation_executor::guard transaction(twrp_operation_executor::instance().mutex());
   int ret = false;
   bool found = false;
-  const std::string local_path = TWFunc::GetRootPath(Path);
+  const std::string local_path = NormalizeMountPath(TWFunc::GetRootPath(Path));
 
   if (local_path == "/tmp" || local_path == "/") return true;
 
@@ -846,7 +861,7 @@ bool TWPartitionManager::UnmountByPath(const std::string& path, const bool displ
   twrp_operation_executor::guard transaction(twrp_operation_executor::instance().mutex());
   int ret = false;
   bool found = false;
-  const std::string local_path = TWFunc::GetRootPath(path);
+  const std::string local_path = NormalizeMountPath(TWFunc::GetRootPath(path));
 
   // Iterate through all partitions
   for (const TWPartition* partition : partitions_) {
@@ -893,9 +908,7 @@ int TWPartitionManager::MountSettingsStorage(const bool display_error) const {
 TWPartition* TWPartitionManager::FindPartitionByPath(const std::string& Path) const {
   // Serialize traversal with hotplug changes; callers must protect pointer use too.
   twrp_operation_executor::guard transaction(twrp_operation_executor::instance().mutex());
-  std::string local_path = TWFunc::GetRootPath(Path);
-
-  if (local_path == "/system") local_path = GetAndroidRootPath();
+  const std::string local_path = NormalizeMountPath(TWFunc::GetRootPath(Path));
   for (TWPartition* partition : partitions_) {
     if (MatchesPath(partition, local_path)) return partition;
   }
@@ -1425,6 +1438,8 @@ void TWPartitionManager::SetRestoreFiles(const std::string& restore_name) const 
 
   DataManager::SetValue("tw_restore_encrypted", 0);
   const std::string android_root = GetAndroidRootPath();
+  const std::string vendor_root = GetVendorRootPath();
+  const std::string odm_root = GetOdmRootPath();
 
   std::error_code ec;
   fs::directory_iterator it(restore_name, ec);
@@ -1483,6 +1498,8 @@ void TWPartitionManager::SetRestoreFiles(const std::string& restore_name) const 
 
     if (!part->is_sub_partition_) {
       if (part->backup_path_ == android_root) restore_list += "/system;";
+      else if (part->backup_path_ == vendor_root) restore_list += "/vendor;";
+      else if (part->backup_path_ == odm_root) restore_list += "/odm;";
       else restore_list += part->backup_path_ + ";";
     }
   }
@@ -1495,9 +1512,7 @@ void TWPartitionManager::SetRestoreFiles(const std::string& restore_name) const 
 int TWPartitionManager::WipeByPath(const std::string& Path) const {
   int ret = false;
   bool found = false;
-  std::string local_path = TWFunc::GetRootPath(Path);
-
-  if (local_path == "/system") local_path = GetAndroidRootPath();
+  const std::string local_path = NormalizeMountPath(TWFunc::GetRootPath(Path));
   if (Path == "/cache") {
     if (const TWPartition* cache = FindPartitionByPath("/cache"); !cache) {
       if (TWPartition* dat = FindPartitionByPath("/data")) {
@@ -2245,7 +2260,7 @@ void TWPartitionManager::UnmountMainPartitions() const {
   // Also unmounts boot if boot is mountable
   LOGINFO("Unmounting main partitions...\n");
 
-  if (FindPartitionByPath("/vendor")) UnmountByPath("/vendor", false);
+  if (FindPartitionByPath(GetVendorRootPath())) UnmountByPath(GetVendorRootPath(), false);
   if (FindPartitionByPath(GetAndroidRootPath())) UnmountByPath(GetAndroidRootPath(), true);
   if (FindPartitionByPath("/product")) UnmountByPath("/product", false);
   if (!datamedia) UnmountByPath("/data", true);
@@ -2989,7 +3004,7 @@ void TWPartitionManager::TranslatePartitionDisplayNames() const {
   LOGINFO("Translating partition display names\n");
   TranslatePartition("/system", "system", "System");
   TranslatePartition("/system_image", "system_image", "System Image");
-  TranslatePartition("/vendor", "vendor", "Vendor");
+  TranslatePartition(GetVendorRootPath(), "vendor", "Vendor");
   TranslatePartition("/vendor_image", "vendor_image", "Vendor Image");
   TranslatePartition("/cache", "cache", "Cache");
   TranslatePartition("/boot", "boot", "Boot");
@@ -3103,6 +3118,14 @@ std::string TWPartitionManager::GetActiveSlotDisplay() {
 
 std::string TWPartitionManager::GetAndroidRootPath() {
   return "/system_root";
+}
+
+std::string TWPartitionManager::GetVendorRootPath() {
+  return "/vendor_root";
+}
+
+std::string TWPartitionManager::GetOdmRootPath() {
+  return "/odm_root";
 }
 
 void TWPartitionManager::RemoveUeventDevices(const std::string& sysfs_path) {
@@ -3409,7 +3432,9 @@ bool TWPartitionManager::PrepareEmptyFolder(const std::string& Folder) {
 }
 
 std::string TWPartitionManager::GetBarePartitionName(const std::string& mountpoint) {
-  if (mountpoint == "/system_root") return "system";
+  if (mountpoint == GetAndroidRootPath()) return "system";
+  if (mountpoint == GetVendorRootPath()) return "vendor";
+  if (mountpoint == GetOdmRootPath()) return "odm";
   return TWFunc::RemoveBeginningSlash(mountpoint);
 }
 

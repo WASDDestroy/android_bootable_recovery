@@ -788,14 +788,16 @@ std::string TWFunc::GetPropertyFromPartition(const std::string& prop_name,
                                              TWPartitionManager& partition_manager,
                                              const fs::path& mount_point,
                                              const std::string& prop_file_name) {
-  const bool was_mounted = partition_manager.IsMountedByPath(mount_point);
-  if (!partition_manager.MountByPath(mount_point, true)) {
+  const TWPartition* part = partition_manager.FindPartitionByPath(mount_point);
+  const fs::path resolved_mount = part ? fs::path(part->GetMountPoint()) : mount_point;
+  const bool was_mounted = partition_manager.IsMountedByPath(resolved_mount);
+  if (!partition_manager.MountByPath(resolved_mount, true)) {
     return {};
   }
 
-  const std::string prop_file = mount_point == partition_manager.GetAndroidRootPath()
-                                  ? mount_point / "system" / prop_file_name
-                                  : mount_point / prop_file_name;
+  const std::string prop_file = resolved_mount == partition_manager.GetAndroidRootPath()
+                                  ? resolved_mount / "system" / prop_file_name
+                                  : resolved_mount / prop_file_name;
 
   std::string prop_value;
   if (!IsPathExists(prop_file)) {
@@ -817,7 +819,7 @@ std::string TWFunc::GetPropertyFromPartition(const std::string& prop_name,
   }
 
   if (!was_mounted) {
-    partition_manager.UnmountByPath(mount_point, false);
+    partition_manager.UnmountByPath(resolved_mount, false);
   }
   return prop_value;
 }
@@ -1326,7 +1328,8 @@ static std::string GetFstabPath() {
     if (!fs_mgr_get_boot_config(prop, &suffix)) continue;
 
     for (const char* prefix : {
-           // late-boot/post-boot locations
+           // late-boot/post-boot locations (dedicated recovery mount points first)
+           "/odm_root/etc/fstab.", "/vendor_root/etc/fstab.",
            "/odm/etc/fstab.", "/vendor/etc/fstab.",
            // early boot locations
            "/system/etc/fstab.", "/first_stage_ramdisk/system/etc/fstab.",

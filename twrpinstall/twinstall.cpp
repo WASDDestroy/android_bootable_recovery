@@ -307,16 +307,16 @@ int TWinstall_zip(const char* path, int* wipe_cache, bool check_for_digest) {
 			gui2_console::highlight("flash_ab_inactive", PartitionManager.GetActiveSlotDisplay()=="A"?"B":"A");
 			// We need this so backuptool can do its magic
 			bool system_mount_state = PartitionManager.IsMountedByPath(PartitionManager.GetAndroidRootPath());
-			bool vendor_mount_state = PartitionManager.IsMountedByPath("/vendor");
+			bool vendor_mount_state = PartitionManager.IsMountedByPath(PartitionManager.GetVendorRootPath());
 			PartitionManager.MountByPath(PartitionManager.GetAndroidRootPath(), false);
-			PartitionManager.MountByPath("/vendor", false);
+			PartitionManager.MountByPath(PartitionManager.GetVendorRootPath(), false);
 			TWFunc::CopyFile("/system/bin/sh", "/tmp/sh", 0755);
 			mount("/tmp/sh", "/system/bin/sh", "auto", MS_BIND, NULL);
 			ret_val = Run_Update_Binary(path, wipe_cache, AB_OTA_ZIP_TYPE);
 			umount("/system/bin/sh");
 			unlink("/tmp/sh");
 			if (!vendor_mount_state)
-				PartitionManager.UnmountByPath("/vendor", false);
+				PartitionManager.UnmountByPath(PartitionManager.GetVendorRootPath(), false);
 			if (!system_mount_state)
 				PartitionManager.UnmountByPath(PartitionManager.GetAndroidRootPath(), false);
 			if (ret_val == INSTALL_SUCCESS) {

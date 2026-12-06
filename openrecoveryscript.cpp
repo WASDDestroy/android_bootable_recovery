@@ -313,6 +313,10 @@ int OpenRecoveryScript::run_script_file(void) {
 					strcpy(mount, value);
 				if (!strcmp(mount, "/system"))
 					strcpy(mount, PartitionManager.GetAndroidRootPath().c_str());
+				else if (!strcmp(mount, "/vendor"))
+					strcpy(mount, PartitionManager.GetVendorRootPath().c_str());
+				else if (!strcmp(mount, "/odm"))
+					strcpy(mount, PartitionManager.GetOdmRootPath().c_str());
 				if (PartitionManager.MountByPath(mount, true))
 					gui2_console::info("mounted", mount);
 			} else if (strcmp(command, "unmount") == 0 || strcmp(command, "umount") == 0) {
@@ -325,6 +329,10 @@ int OpenRecoveryScript::run_script_file(void) {
 					strcpy(mount, value);
 				if (!strcmp(mount, "/system"))
 					strcpy(mount, PartitionManager.GetAndroidRootPath().c_str());
+				else if (!strcmp(mount, "/vendor"))
+					strcpy(mount, PartitionManager.GetVendorRootPath().c_str());
+				else if (!strcmp(mount, "/odm"))
+					strcpy(mount, PartitionManager.GetOdmRootPath().c_str());
 				if (PartitionManager.UnmountByPath(mount, true))
 					gui2_console::info("unmounted", mount);
 			} else if (strcmp(command, "set") == 0) {

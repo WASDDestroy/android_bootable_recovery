@@ -369,9 +369,10 @@ bool twrpRepacker::Flash_Current_Twrp() {
 			LOGERR("can not find ramdisk-files.txt");
 			return false;
 	}
-	if (PartitionManager.IsMountedByPath("/vendor") && !PartitionManager.UnmountByPath("/vendor", false)) {
-		// Try to force umount /vendor
-		PartitionManager.UnmountByPath("/vendor", false, MNT_FORCE|MNT_DETACH);
+	if (PartitionManager.IsMountedByPath(PartitionManager.GetVendorRootPath()) &&
+	    !PartitionManager.UnmountByPath(PartitionManager.GetVendorRootPath(), false)) {
+		// Try to force umount /vendor_root
+		PartitionManager.UnmountByPath(PartitionManager.GetVendorRootPath(), false, MNT_FORCE|MNT_DETACH);
 	}
 	RepackOptionsStruct Repack_Options;
 	Repack_Options.Disable_Verity = false;

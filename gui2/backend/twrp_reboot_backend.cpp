@@ -41,12 +41,12 @@ std::string twrp_reboot_backend::active_slot() const {
 bool twrp_reboot_backend::set_active_slot(boot_slot slot) {
   const std::string arg = slot == boot_slot::A ? "A" : "B";
   operation_start("Set Boot Slot");
-  if (PartitionManager.FindPartitionByPath("/vendor")) {
-    if (!PartitionManager.UnmountByPath("/vendor", false)) {
-      // PartitionManager failed to unmount /vendor, this should not happen,
+  if (PartitionManager.FindPartitionByPath(PartitionManager.GetVendorRootPath())) {
+    if (!PartitionManager.UnmountByPath(PartitionManager.GetVendorRootPath(), false)) {
+      // PartitionManager failed to unmount /vendor_root, this should not happen,
       // but in case it does, do a lazy unmount
       LOGINFO("WARNING: vendor partition could not be unmounted normally!\n");
-      PartitionManager.UnmountByPath("/vendor", false, MNT_DETACH);
+      PartitionManager.UnmountByPath(PartitionManager.GetVendorRootPath(), false, MNT_DETACH);
     }
   }
   PartitionManager.SetActiveSlot(arg);

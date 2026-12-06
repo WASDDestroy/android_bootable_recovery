@@ -23,7 +23,7 @@ namespace gui2_backend {
 int mountsystemtoggle(const std::string& arg) {
   int op_status = 0;
   bool remount_system = PartitionManager.IsMountedByPath(PartitionManager.GetAndroidRootPath());
-  bool remount_vendor = PartitionManager.IsMountedByPath("/vendor");
+  bool remount_vendor = PartitionManager.IsMountedByPath(PartitionManager.GetVendorRootPath());
 
   operation_start("Toggle System Mount");
   if (!PartitionManager.UnmountByPath(PartitionManager.GetAndroidRootPath(), true)) {
@@ -45,7 +45,7 @@ int mountsystemtoggle(const std::string& arg) {
     } else {
       op_status = 1;  // fail
     }
-    Part = PartitionManager.FindPartitionByPath("/vendor");
+    Part = PartitionManager.FindPartitionByPath(PartitionManager.GetVendorRootPath());
     if (Part) {
       if (arg == "0") {
         Part->ChangeMountReadOnly(false);

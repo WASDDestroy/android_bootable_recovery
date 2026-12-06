@@ -509,10 +509,14 @@ bool TWPartition::ClassifyByMountPoint(bool display_error) {
       set_display_names("Product");
       backup_name_ = "Product";
       can_be_backed_up_ = wipe_available_in_gui_ = !is_super_;
-    } else if (mount_point_ == "/odm") {
+    } else if (mount_point_ == "/odm" || mount_point_ == TWPartitionManager::GetOdmRootPath()) {
+      mount_point_ = TWPartitionManager::GetOdmRootPath();
+      backup_path_ = mount_point_;
+      storage_path_ = mount_point_;
       set_display_names("ODM");
       backup_name_ = "ODM";
       can_be_backed_up_ = wipe_available_in_gui_ = !is_super_;
+      MakeDir(TWPartitionManager::GetOdmRootPath(), true);
     } else if (mount_point_ == "/data") {
       set_display_names("Data");
       wipe_available_in_gui_ = true;
@@ -547,8 +551,13 @@ bool TWPartition::ClassifyByMountPoint(bool display_error) {
       backup_display_name_ = display_name_;
       DataManager::SetValue("tw_boot_is_mountable", 1);
       can_be_backed_up_ = true;
-    } else if (mount_point_ == "/vendor") {
+    } else if (mount_point_ == "/vendor" || mount_point_ == TWPartitionManager::GetVendorRootPath()) {
+      mount_point_ = TWPartitionManager::GetVendorRootPath();
+      backup_path_ = mount_point_;
+      storage_path_ = mount_point_;
       set_display_names("Vendor");
+      backup_name_ = "vendor";
+      MakeDir(TWPartitionManager::GetVendorRootPath(), true);
     } else if (mount_point_ == "/metadata") {
       set_display_names("Metadata");
     } else if (mount_point_ == "/odm_dlkm") {
@@ -2074,7 +2083,14 @@ bool TWPartition::WipeExtfs(const std::string& file_system) {
   }
 
   // e2fsdroid presence was already checked at the top of this function.
-  const std::string file_contexts_entry = (mount_point_ == "/system_root" ? "/" : mount_point_);
+  std::string file_contexts_entry = mount_point_;
+  if (mount_point_ == TWPartitionManager::GetAndroidRootPath()) {
+    file_contexts_entry = "/";
+  } else if (mount_point_ == TWPartitionManager::GetVendorRootPath()) {
+    file_contexts_entry = "/vendor";
+  } else if (mount_point_ == TWPartitionManager::GetOdmRootPath()) {
+    file_contexts_entry = "/odm";
+  }
   char* secontext = nullptr;
   if (!selinux_handle || selabel_lookup(selinux_handle, &secontext, file_contexts_entry.c_str(),
                                         S_IFDIR) < 0) {
@@ -3099,7 +3115,7 @@ std::string TWPartition::GetBackupName() {
   return backup_name_;
 }
 
-std::string TWPartition::GetMountPoint() {
+std::string TWPartition::GetMountPoint() const {
   return mount_point_;
 }
 

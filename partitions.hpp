@@ -305,7 +305,7 @@ public:
   bool DecryptFbeDe();
 
   // Return mount_point_ or directory the current partition is mounted on
-  std::string GetMountPoint();
+  std::string GetMountPoint() const;
 
   // Returns true if this partition is a super volume
   [[nodiscard]] bool GetSuperStatus() const;
@@ -870,6 +870,12 @@ public:
 
   // Returns path of ANDROID_ROOT environment variable
   static std::string GetAndroidRootPath();
+
+  // Returns dedicated mount point for the ROM vendor partition
+  static std::string GetVendorRootPath();
+
+  // Returns dedicated mount point for the ROM odm partition
+  static std::string GetOdmRootPath();
 
   // Used for uevent code
   pollfd uevent_pfd{};
