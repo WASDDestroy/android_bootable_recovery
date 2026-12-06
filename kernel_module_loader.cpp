@@ -34,6 +34,41 @@ static std::string TmpfsModuleDir(const fs::path& module_dir) {
   return fs::path("/tmp") / module_dir.relative_path();
 }
 
+static std::string CanonicalModuleDir(const fs::path& module_dir) {
+  const fs::path vendor_root = TWPartitionManager::GetVendorRootPath();
+  if (module_dir == vendor_root) return "/vendor";
+  const fs::path rel = module_dir.lexically_relative(vendor_root);
+  if (!rel.empty() && rel != "." && rel.native().front() != '.') {
+    return (fs::path("/vendor") / rel).string();
+  }
+  return module_dir.string();
+}
+
+static void RewriteModulesDep(const fs::path& dest_module_dir, const std::string& canonical_dir) {
+  const fs::path dep_file = dest_module_dir / "modules.dep";
+  std::string contents;
+  if (!android::base::ReadFileToString(dep_file, &contents)) return;
+
+  const std::string old_prefix = canonical_dir + "/";
+  const std::string new_prefix = dest_module_dir.string() + "/";
+  if (old_prefix == new_prefix) return;
+
+  bool modified = false;
+  size_t pos = 0;
+  while ((pos = contents.find(old_prefix, pos)) != std::string::npos) {
+    if (pos == 0 || contents[pos - 1] == '\n' || contents[pos - 1] == ' ') {
+      contents.replace(pos, old_prefix.size(), new_prefix);
+      pos += new_prefix.size();
+      modified = true;
+    } else {
+      pos += 1;
+    }
+  }
+  if (modified && !android::base::WriteStringToFile(contents, dep_file)) {
+    LOGINFO("Unable to rewrite module dependency paths in %s\n", dep_file.c_str());
+  }
+}
+
 BootMode KernelModuleLoader::GetBootMode() {
   std::string force_normal_boot;
   std::string twrpfastboot;
@@ -171,7 +206,7 @@ bool KernelModuleLoader::LoadVendorModules() {
   return true;
 }
 
-bool KernelModuleLoader::TryAndLoadModules(std::string module_dir, const bool vendor_is_mounted) {
+bool KernelModuleLoader::TryAndLoadModules(std::string module_dir, const bool /*vendor_is_mounted*/) {
   LOGINFO("Checking directory: %s\n", module_dir.c_str());
   const std::string dest_module_dir = TmpfsModuleDir(module_dir);
   TWFunc::RecursiveMkdir(dest_module_dir);
@@ -180,21 +215,12 @@ bool KernelModuleLoader::TryAndLoadModules(std::string module_dir, const bool ve
     return false;
   }
   if (!WriteModuleList(dest_module_dir)) return false;
-  /* When /vendor is not mounted we cannot bind onto it; remap to the
-   * ramdisk /lib/modules target instead. */
-  if (!vendor_is_mounted && std::string_view{ module_dir } == kVendorModuleDir)
-    module_dir = kVendorBootModuleDir;
-  LOGINFO("mounting %s on %s\n", dest_module_dir.c_str(), module_dir.c_str());
-  if (mount(dest_module_dir.c_str(), module_dir.c_str(), nullptr, MS_BIND, nullptr) == 0) {
-    Modprobe modprobe({ module_dir }, "modules.load.twrp", false);
-    const bool loaded = modprobe.LoadListedModules(false);
-    umount2(module_dir.c_str(), MNT_DETACH);
-    LOGINFO("libmodprobe processed %d modules from %s\n", modprobe.GetModuleCount(),
-            module_dir.c_str());
-    return loaded;
-  }
-  LOGINFO("Unable to mount %s on %s\n", dest_module_dir.c_str(), module_dir.c_str());
-  return false;
+  RewriteModulesDep(dest_module_dir, CanonicalModuleDir(module_dir));
+  Modprobe modprobe({ dest_module_dir }, "modules.load.twrp", false);
+  const bool loaded = modprobe.LoadListedModules(false);
+  LOGINFO("libmodprobe processed %d modules from %s\n", modprobe.GetModuleCount(),
+          dest_module_dir.c_str());
+  return loaded;
 }
 
 std::vector<std::string> KernelModuleLoader::SkipLoadedKernelModules() {
