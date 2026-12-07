@@ -15,6 +15,7 @@ struct confirm_dialog_options {
   lv_event_cb_t cancel_callback = nullptr;
   lv_event_cb_t confirm_callback = nullptr;
   lv_event_cb_t press_guard_callback = nullptr;
+  bool danger = false;
 };
 
 lv_obj_t* create_confirm_dialog(const confirm_dialog_options& options);
