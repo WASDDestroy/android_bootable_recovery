@@ -229,6 +229,10 @@ struct page_state {
   size_t console_consumed = 0;
   uint64_t console_last_poll_ms = 0;
   reboot_page_state reboot;
+  int ufs_snapshot_selected_index = -1;
+  bool ufs_snapshot_restore_error = false;
+  gui2_components::swipe_slider ufs_snapshot_confirm;
+  lv_obj_t* ufs_snapshot_dialog = nullptr;
 };
 
 }  // namespace gui2_pages

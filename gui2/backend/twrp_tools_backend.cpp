@@ -13,6 +13,7 @@
 #include "twrpRepacker.hpp"
 #include "twrpinstall/include/set_metadata.h"
 #include "twrp_operation.h"
+#include "ufs_snapshot.hpp"
 #include "unit_conversion.hpp"
 #include "variables.h"
 
@@ -302,6 +303,19 @@ int disableAVB2() {
   return op_status;
 }
 
+int clear_ufs_snapshot() {
+  int op_status = 1;
+  operation_start("Clear UFS Snapshot");
+  if (twrp_ufs_snapshot::ClearUfsSnapshot()) {
+    gui2_console::info("ufs_snapshot_clear_done");
+    op_status = 0;
+  } else {
+    gui2_console::log_error("ufs_snapshot_clear_err");
+  }
+  operation_end(op_status);
+  return op_status;
+}
+
 std::string base_name(const std::string& path) {
   const size_t slash = path.find_last_of('/');
   return slash == std::string::npos ? path : path.substr(slash + 1);
@@ -445,6 +459,9 @@ void twrp_tools_backend::run(tool_job job, std::string target, std::string value
       break;
     case tool_job::REPACK_IMAGE:
       op_status = repackimage();
+      break;
+    case tool_job::CLEAR_UFS_SNAPSHOT:
+      op_status = clear_ufs_snapshot();
       break;
   }
   {

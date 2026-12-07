@@ -53,6 +53,8 @@ enum class page_id {
   TOOL_CONFIRM,
   TOOL_PROGRESS,
   TOOL_INPUT,
+  UFS_SNAPSHOT_LIST,
+  UFS_SNAPSHOT_DETAIL,
 };
 
 struct page_request {

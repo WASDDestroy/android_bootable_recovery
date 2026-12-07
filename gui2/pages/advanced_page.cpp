@@ -46,6 +46,7 @@ void build_advanced_page(const advanced_page_options& options) {
   add(options.fix_bootloop_target, strings.fix_bootloop_title, strings.fix_bootloop_summary);
   add(options.unmap_super_target, strings.unmap_title, strings.unmap_summary);
   add(options.merge_snapshots_target, strings.merge_title, strings.merge_summary);
+  add(options.ufs_snapshot_target, strings.ufs_snapshot_title, strings.ufs_snapshot_summary);
 }
 
 }  // namespace gui2_pages

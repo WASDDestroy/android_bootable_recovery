@@ -439,6 +439,34 @@ struct language_pack {
   const char* progress_wipe_log;
   const char* progress_install_title;
   const char* swap_navigation;
+  const char* ufs_snapshot_title;
+  const char* ufs_snapshot_summary;
+  const char* ufs_snapshot_interface;
+  const char* ufs_snapshot_controller_status;
+  const char* ufs_snapshot_choose;
+  const char* ufs_snapshot_empty;
+  const char* ufs_snapshot_refresh;
+  const char* ufs_snapshot_time_label;
+  const char* ufs_snapshot_type_label;
+  const char* ufs_snapshot_slot_label;
+  const char* ufs_snapshot_boot_slot_label;
+  const char* ufs_snapshot_type_v1;
+  const char* ufs_snapshot_type_global;
+  const char* ufs_snapshot_type_userdata;
+  const char* ufs_snapshot_type_system;
+  const char* ufs_snapshot_type_slot;
+  const char* ufs_snapshot_time_unknown;
+  const char* ufs_snapshot_detail_warning;
+  const char* ufs_snapshot_swipe_restore;
+  const char* ufs_snapshot_confirm_title;
+  const char* ufs_snapshot_confirm_body;
+  const char* ufs_snapshot_confirm_action;
+  const char* ufs_snapshot_restore_failed;
+  const char* ufs_snapshot_clear_title;
+  const char* ufs_snapshot_clear_summary;
+  const char* ufs_snapshot_clear_confirm;
+  const char* ufs_snapshot_clearing;
+  const char* ufs_snapshot_cleared;
 
   // Recovery messages; appended to preserve existing UI field order.
   const char* adopted_storage;
@@ -641,6 +669,11 @@ struct language_pack {
   const char* total_partitions_backup;
   const char* total_restore_size;
   const char* tw_folder_exists;
+  const char* ufs_snapshot_armed;
+  const char* ufs_snapshot_clear_done;
+  const char* ufs_snapshot_clear_err;
+  const char* ufs_snapshot_clear_warn;
+  const char* ufs_snapshot_restore_err;
   const char* unable_find_part_path;
   const char* unable_locate_part_backup_name;
   const char* unable_locate_storage;

@@ -495,6 +495,7 @@ cc_binary {
         "gui2/backend/twrp_sideload_backend.cpp",
         "gui2/backend/twrp_terminal_backend.cpp",
         "gui2/backend/twrp_tools_backend.cpp",
+        "gui2/backend/twrp_ufs_snapshot_backend.cpp",
         "gui2/backend/twrp_wifi_backend.cpp",
         "gui2/backend/twrp_wipe_backend.cpp",
         "gui2/backend/twrp_operation.cpp",

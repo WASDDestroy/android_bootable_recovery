@@ -114,6 +114,7 @@ cc_library_shared {
         "pages/restore_page.cpp",
         "pages/timezone_page.cpp",
         "pages/timezone_logic.cpp",
+        "pages/ufs_snapshot_page.cpp",
         "shell/page_scaffold.cpp",
         "shell/quick_panel.cpp",
         "shell/confirm_dialog.cpp",

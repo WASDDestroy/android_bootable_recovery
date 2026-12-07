@@ -15,6 +15,7 @@
 #include "backend/sideload_backend.h"
 #include "backend/startup_backend.h"
 #include "backend/tools_backend.h"
+#include "backend/ufs_snapshot_backend.h"
 
 namespace gui2_app {
 
@@ -40,6 +41,7 @@ struct runtime_state {
   gui2_backend::sideload_backend* sideload = nullptr;
   gui2_backend::startup_backend* startup = nullptr;
   gui2_backend::tools_backend* tools = nullptr;
+  gui2_backend::ufs_snapshot_backend* ufs_snapshot = nullptr;
   gui2_backend::background_backend* background = nullptr;
   bool reboot_requested = false;
 };

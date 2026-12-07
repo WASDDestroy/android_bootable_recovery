@@ -71,6 +71,7 @@
 #include "pages/sideload_page.h"
 #include "pages/system_read_only_page.h"
 #include "pages/tool_pages.h"
+#include "pages/ufs_snapshot_page.h"
 #include "pages/wipe_page.h"
 #include "pages/progress_page.h"
 #include "pages/restore_page.h"
@@ -120,6 +121,7 @@ static gui2_backend::install_backend*& install = runtime.install;
 static gui2_backend::startup_backend*& startup = runtime.startup;
 static gui2_backend::sideload_backend*& sideload = runtime.sideload;
 static gui2_backend::tools_backend*& tools = runtime.tools;
+static gui2_backend::ufs_snapshot_backend*& ufs_snapshot = runtime.ufs_snapshot;
 static gui2_backend::background_backend*& background = runtime.background;
 static gui2_shell::status_bar_controller status_controller;
 static gui2_pages::mount_page_view mount_view;
@@ -308,10 +310,16 @@ static void screen_lock_unlocked(void* user_data);
 static void reboot_option_event_cb(lv_event_t* event);
 static void reboot_slot_event_cb(lv_event_t* event);
 static void reboot_confirmation_complete(void* user_data);
+static void show_ufs_snapshot_list_page(page_transition transition);
+static void show_ufs_snapshot_detail_page(page_transition transition);
+static void dismiss_ufs_snapshot_dialog(void);
 
 static void navigate_to(page_kind page, const void* payload = nullptr,
                         page_transition transition = page_transition::PUSH) {
+  dismiss_ufs_snapshot_dialog();
   if (page_router.current() == page_kind::REBOOT) page_state.reboot.confirmation_slider.detach();
+  if (page_router.current() == page_kind::UFS_SNAPSHOT_DETAIL)
+    page_state.ufs_snapshot_confirm.detach();
   page_router.navigate(page, payload, transition);
 }
 
@@ -466,6 +474,7 @@ enum class settings_target {
   REFLASH_TWRP,
   INSTALL_KERNEL,
   UNMAP_SUPER,
+  UFS_SNAPSHOT,
 };
 
 static constexpr settings_target language_target = settings_target::LANGUAGE;
@@ -493,6 +502,7 @@ static constexpr settings_target install_ramdisk_target = settings_target::INSTA
 static constexpr settings_target reflash_twrp_target = settings_target::REFLASH_TWRP;
 static constexpr settings_target install_kernel_target = settings_target::INSTALL_KERNEL;
 static constexpr settings_target unmap_super_target = settings_target::UNMAP_SUPER;
+static constexpr settings_target ufs_snapshot_target = settings_target::UFS_SNAPSHOT;
 // 0..count-1 for the rows of a list to carry as their user data. A longer list
 // gets a new table; the old ones stay, so rows already built keep theirs.
 static const int* row_indices(size_t count) {
@@ -581,6 +591,10 @@ static std::string parent_path(const std::string& path) {
 
 static void navigate_back(void) {
   close_quick_menu();
+  if (page_state.ufs_snapshot_dialog != nullptr) {
+    dismiss_ufs_snapshot_dialog();
+    return;
+  }
   if (page_router.current() == page_kind::REBOOT) {
     const auto return_request = page_state.reboot.return_request;
     navigate_to(return_request.id, return_request.payload, page_transition::POP);
@@ -706,6 +720,10 @@ static void navigate_back(void) {
       navigate_to(page_kind::ACTION,
                   &gui2_pages::action_definitions()[static_cast<int>(action_id::ADVANCED)],
                   page_transition::POP);
+  } else if (page_router.current() == page_kind::UFS_SNAPSHOT_DETAIL) {
+    navigate_to(page_kind::UFS_SNAPSHOT_LIST, nullptr, page_transition::POP);
+  } else if (page_router.current() == page_kind::UFS_SNAPSHOT_LIST) {
+    navigate_to(page_kind::ACTION, advanced_definition(), page_transition::POP);
   } else if (!home_page_active) {
     navigate_to(page_kind::HOME, nullptr, page_transition::POP);
   }
@@ -1354,6 +1372,10 @@ static void settings_option_event_cb(lv_event_t* event) {
     page_state.install_repack = true;
     page_state.install_path.clear();
     navigate_to(page_kind::INSTALL);
+  } else if (*target == settings_target::UFS_SNAPSHOT) {
+    page_state.ufs_snapshot_selected_index = -1;
+    page_state.ufs_snapshot_restore_error = false;
+    navigate_to(page_kind::UFS_SNAPSHOT_LIST);
   } else if (*target == settings_target::TWRP_FOLDER ||
              *target == settings_target::FIX_BOOTLOOP ||
              *target == settings_target::MERGE_SNAPSHOTS ||
@@ -5219,6 +5241,144 @@ static void restore_manage_event_cb(lv_event_t* event) {
 
 static std::string advanced_twrp_folder_detail;
 
+static gui2_backend::ufs_snapshot_status ufs_snapshot_cache;
+static std::string ufs_snapshot_active_boot_slot;
+static std::string ufs_snapshot_confirm_body_text;
+
+static void dismiss_ufs_snapshot_dialog(void) {
+  if (page_state.ufs_snapshot_dialog != nullptr) {
+    lv_obj_delete(page_state.ufs_snapshot_dialog);
+    page_state.ufs_snapshot_dialog = nullptr;
+  }
+}
+
+static void ufs_snapshot_select_event_cb(lv_event_t* event) {
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED || !accept_click(event)) return;
+  const auto* index = static_cast<const int*>(lv_event_get_user_data(event));
+  if (index == nullptr || *index < 0 ||
+      static_cast<size_t>(*index) >= ufs_snapshot_cache.items.size())
+    return;
+  page_state.ufs_snapshot_selected_index = *index;
+  page_state.ufs_snapshot_restore_error = false;
+  navigate_to(page_kind::UFS_SNAPSHOT_DETAIL, nullptr, page_transition::PUSH);
+}
+
+static void ufs_snapshot_refresh_event_cb(lv_event_t* event) {
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED || !accept_click(event)) return;
+  navigate_to(page_kind::UFS_SNAPSHOT_LIST, nullptr, page_transition::REPLACE);
+}
+
+static void ufs_snapshot_clear_event_cb(lv_event_t* event) {
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED || !accept_click(event) || tools == nullptr)
+    return;
+  tool_request request;
+  request.job = gui2_backend::tool_job::CLEAR_UFS_SNAPSHOT;
+  request.title = strings().ufs_snapshot_clear_title;
+  request.summary = strings().ufs_snapshot_clear_summary;
+  request.text = strings().ufs_snapshot_clear_confirm;
+  request.tone = gui2_pages::confirm_tone::DANGER;
+  request.swipe = strings().swipe_confirm;
+  request.running = strings().ufs_snapshot_clearing;
+  request.done = strings().ufs_snapshot_cleared;
+  request.back = page_at(page_router.current());
+  request.after = page_at(page_kind::UFS_SNAPSHOT_LIST);
+  open_tool_confirm(request);
+}
+
+static void ufs_snapshot_dialog_cancel_cb(lv_event_t* event) {
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED || !accept_click(event)) return;
+  dismiss_ufs_snapshot_dialog();
+}
+
+static void ufs_snapshot_dialog_confirm_cb(lv_event_t* event) {
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED || !accept_click(event)) return;
+  dismiss_ufs_snapshot_dialog();
+  const int index = page_state.ufs_snapshot_selected_index;
+  if (ufs_snapshot == nullptr || index < 0 ||
+      static_cast<size_t>(index) >= ufs_snapshot_cache.items.size())
+    return;
+  const auto& item = ufs_snapshot_cache.items[static_cast<size_t>(index)];
+  if (!ufs_snapshot->trigger_restore(item.is_v2, item.slot) || reboot == nullptr ||
+      !reboot->request_reboot(gui2_backend::reboot_target::SYSTEM)) {
+    page_state.ufs_snapshot_restore_error = true;
+    navigate_to(page_kind::UFS_SNAPSHOT_DETAIL, nullptr, page_transition::REPLACE);
+    return;
+  }
+  reboot_requested = true;
+}
+
+static void ufs_snapshot_restore_swiped(void*) {
+  page_state.ufs_snapshot_confirm.reset();
+  const int index = page_state.ufs_snapshot_selected_index;
+  if (index < 0 || static_cast<size_t>(index) >= ufs_snapshot_cache.items.size() ||
+      page_state.ufs_snapshot_dialog != nullptr)
+    return;
+  const auto& item = ufs_snapshot_cache.items[static_cast<size_t>(index)];
+  const std::string timestamp =
+      item.timestamp.empty() ? std::string(strings().ufs_snapshot_time_unknown) : item.timestamp;
+  ufs_snapshot_confirm_body_text = format_text(strings().ufs_snapshot_confirm_body, timestamp);
+  gui2_shell::confirm_dialog_options dialog;
+  dialog.metrics = &ui;
+  dialog.title = strings().ufs_snapshot_confirm_title;
+  dialog.body = ufs_snapshot_confirm_body_text.c_str();
+  dialog.cancel = strings().cancel;
+  dialog.confirm = strings().ufs_snapshot_confirm_action;
+  dialog.cancel_callback = ufs_snapshot_dialog_cancel_cb;
+  dialog.confirm_callback = ufs_snapshot_dialog_confirm_cb;
+  dialog.press_guard_callback = press_cancel_guard_cb;
+  dialog.danger = true;
+  page_state.ufs_snapshot_dialog = gui2_shell::create_confirm_dialog(dialog);
+}
+
+static void show_ufs_snapshot_list_page(page_transition transition) {
+  ufs_snapshot_cache = ufs_snapshot == nullptr ? gui2_backend::ufs_snapshot_status()
+                                               : ufs_snapshot->probe();
+  create_page_scaffold(page_kind::UFS_SNAPSHOT_LIST, false, strings().ufs_snapshot_title,
+                       strings().ufs_snapshot_summary, 0, transition);
+  gui2_pages::ufs_snapshot_list_page_options options;
+  options.content = main_content;
+  options.metrics = &ui;
+  options.strings = &strings();
+  options.status = &ufs_snapshot_cache;
+  options.entry_indices = row_indices(ufs_snapshot_cache.items.size());
+  options.select_callback = ufs_snapshot_select_event_cb;
+  options.refresh_callback = ufs_snapshot_refresh_event_cb;
+  options.clear_callback = tools != nullptr ? ufs_snapshot_clear_event_cb : nullptr;
+  options.press_guard_callback = press_cancel_guard_cb;
+  gui2_pages::build_ufs_snapshot_list_page(options);
+}
+
+static void show_ufs_snapshot_detail_page(page_transition transition) {
+  const int index = page_state.ufs_snapshot_selected_index;
+  if (index < 0 || static_cast<size_t>(index) >= ufs_snapshot_cache.items.size()) {
+    navigate_to(page_kind::UFS_SNAPSHOT_LIST, nullptr, page_transition::REPLACE);
+    return;
+  }
+  const auto& item = ufs_snapshot_cache.items[static_cast<size_t>(index)];
+  const char* subtitle =
+      item.timestamp.empty() ? strings().ufs_snapshot_time_unknown : item.timestamp.c_str();
+  create_page_scaffold(page_kind::UFS_SNAPSHOT_DETAIL, false, strings().ufs_snapshot_title,
+                       subtitle, bottom_swipe_reserved(), transition);
+
+  ufs_snapshot_active_boot_slot =
+      reboot == nullptr ? std::string() : reboot->active_slot();
+  gui2_pages::ufs_snapshot_detail_page_options options;
+  options.content = main_content;
+  options.metrics = &ui;
+  options.strings = &strings();
+  options.item = &item;
+  options.version = ufs_snapshot_cache.version.c_str();
+  options.active_boot_slot = ufs_snapshot_active_boot_slot.c_str();
+  options.error_text =
+      page_state.ufs_snapshot_restore_error ? strings().ufs_snapshot_restore_failed : nullptr;
+  options.clear_callback = tools != nullptr ? ufs_snapshot_clear_event_cb : nullptr;
+  options.press_guard_callback = press_cancel_guard_cb;
+  gui2_pages::build_ufs_snapshot_detail_page(options);
+
+  create_bottom_swipe(&page_state.ufs_snapshot_confirm, strings().ufs_snapshot_swipe_restore,
+                      ufs_snapshot_restore_swiped, true);
+}
+
 static void open_advanced_tool(settings_target target) {
   if (tools == nullptr) return;
   if (target == settings_target::TWRP_FOLDER) {
@@ -5729,6 +5889,8 @@ static void show_action_page(const action_definition& definition, page_transitio
         available.install_kernel ? &install_kernel_target : nullptr;
     advanced_options.unmap_super_target =
         available.unmap_super_devices ? &unmap_super_target : nullptr;
+    advanced_options.ufs_snapshot_target =
+        (ufs_snapshot != nullptr && ufs_snapshot->supported()) ? &ufs_snapshot_target : nullptr;
     if (!available.sideload) advanced_options.sideload_target = nullptr;
     gui2_pages::build_advanced_page(advanced_options);
   }
@@ -5943,6 +6105,12 @@ static void build_page(const gui2_pages::page_request& request) {
     case page_kind::TOOL_INPUT:
       show_tool_input_page(request.transition);
       return;
+    case page_kind::UFS_SNAPSHOT_LIST:
+      show_ufs_snapshot_list_page(request.transition);
+      return;
+    case page_kind::UFS_SNAPSHOT_DETAIL:
+      show_ufs_snapshot_detail_page(request.transition);
+      return;
   }
 }
 
@@ -6031,7 +6199,9 @@ static constexpr int appearance_values[2] = { 0, 1 };
 static void rebuild_for_theme(void*) {
   status_controller.stop();
   if (terminal != nullptr && terminal->running()) terminal->stop();
+  dismiss_ufs_snapshot_dialog();
   page_state.reboot.confirmation_slider.detach();
+  page_state.ufs_snapshot_confirm.detach();
   page_host.clear();
   screen_lock.reset();
   screen_actions.reset();
@@ -6361,7 +6531,9 @@ static void shutdown_gui2() {
   if (screen != nullptr && screen->is_recording()) screen->stop_recording();
   status_controller.stop();
   if (terminal != nullptr && terminal->running()) terminal->stop();
+  dismiss_ufs_snapshot_dialog();
   page_state.reboot.confirmation_slider.detach();
+  page_state.ufs_snapshot_confirm.detach();
   page_host.clear();
 
   gui2_app::shutdown_graphics(&graphics);
@@ -6389,6 +6561,7 @@ static void shutdown_gui2() {
   wheel_scroll_controller.reset();
   screen = nullptr;
   reboot = nullptr;
+  ufs_snapshot = nullptr;
   reboot_requested = false;
 }
 
@@ -6693,6 +6866,7 @@ int gui2_start(const gui2_context* context) {
   startup = context->startup;
   sideload = context->sideload;
   tools = context->tools;
+  ufs_snapshot = context->ufs_snapshot;
   background = context->background;
   fastboot_mode = context->fastboot_mode;
   current_language = language_from_code(settings->get_string("tw_language", "en"));

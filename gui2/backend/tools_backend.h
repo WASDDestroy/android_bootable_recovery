@@ -45,6 +45,7 @@ enum class tool_job {
   REFLASH_TWRP,
   // repackimage over tw_filename, tw_repack_kernel and tw_repack_backup_first.
   REPACK_IMAGE,
+  CLEAR_UFS_SNAPSHOT,
 };
 
 enum class tool_state {
