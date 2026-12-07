@@ -75,6 +75,7 @@
 #include "twrp_functions.hpp"
 #include "twrp_uevent.h"
 #include "twrp_operation_executor.h"
+#include "ufs_snapshot.hpp"
 #include "unit_conversion.hpp"
 #include "variables.h"
 #include "gui2/console/stdio_adapter.h"
@@ -1540,6 +1541,9 @@ int TWPartitionManager::WipeByPath(const std::string& Path) const {
     }
   }
   if (found) {
+    if (ret && local_path == "/data" && Path != "/and-sec" && Path != "/cache") {
+      twrp_ufs_snapshot::ClearUfsSnapshotIfPresent();
+    }
     return ret;
   }
   gui2_console::log_error("unable_find_part_path", local_path);
@@ -1563,6 +1567,9 @@ int TWPartitionManager::WipeByPath(const std::string& Path,
     }
   }
   if (found) {
+    if (ret && local_path == "/data" && Path != "/and-sec" && Path != "/cache") {
+      twrp_ufs_snapshot::ClearUfsSnapshotIfPresent();
+    }
     return ret;
   }
   gui2_console::log_error("unable_find_part_path", local_path);
@@ -1580,6 +1587,7 @@ int TWPartitionManager::FactoryReset() const {
     }
   }
   TWFunc::CheckAndRunScript("/system/bin/factoryreset.sh", "Factory Reset Script");
+  if (ret) twrp_ufs_snapshot::ClearUfsSnapshotIfPresent();
   return ret;
 }
 
@@ -1681,7 +1689,10 @@ int TWPartitionManager::FormatData() {
       if (!CheckPendingMerges()) return false;
     }
     ret = dat->WipeEncryption();
-    if (ret) TWFunc::CheckAndRunScript("/system/bin/formatdata.sh", "Format Data Script");
+    if (ret) {
+      TWFunc::CheckAndRunScript("/system/bin/formatdata.sh", "Format Data Script");
+      twrp_ufs_snapshot::ClearUfsSnapshotIfPresent();
+    }
     return ret;
   }
   gui2_console::log_error("unable_to_locate", "/data");

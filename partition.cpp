@@ -68,6 +68,7 @@
 #include "gui2/console/stdio_adapter.h"
 #include "unit_conversion.hpp"
 #include "twrp_operation_executor.h"
+#include "ufs_snapshot.hpp"
 
 #ifdef TW_INCLUDE_CRYPTO
 #include "Decrypt.h"
@@ -1719,6 +1720,7 @@ bool TWPartition::Wipe(const std::string& new_file_system) {
     }
 
     if (is_storage_ && Mount(false) && !is_fbe_) TWPartitionManager::AddMtpStorage(mtp_storage_id_);
+    if (mount_point_ == "/data") twrp_ufs_snapshot::ClearUfsSnapshotIfPresent();
   }
 
   return wiped;
@@ -1997,6 +1999,7 @@ bool TWPartition::WipeEncryption() {
     ret = true;
     if (!key_directory_.empty()) ret = PartitionManager.WipeByPath(key_directory_);
     if (ret) ret = base_partition->PostWipeEncryption();
+    if (ret && mount_point_ == "/data") twrp_ufs_snapshot::ClearUfsSnapshotIfPresent();
     return ret;
   }
   has_data_media_ = save_data_media;
@@ -2154,6 +2157,7 @@ bool TWPartition::WipeExt4() {
     PartitionManager.MountByPath(sedir.c_str(), true);
     rmdir(sedir.c_str());
     mkdir(sedir.c_str(), S_IRWXU | S_IRWXG | S_IWGRP | S_IXGRP);
+    if (mount_point_ == "/data") twrp_ufs_snapshot::ClearUfsSnapshotIfPresent();
     return true;
   }
 #else
@@ -2257,6 +2261,7 @@ bool TWPartition::WipeF2fs() {
   if (TWFunc::ExecCmd(f2fs_command) == 0) {
     RecreateAndSecFolder();
     gui2_console::info("done");
+    if (mount_point_ == "/data") twrp_ufs_snapshot::ClearUfsSnapshotIfPresent();
     return true;
   }
   gui2_console::log_error("unable_to_wipe", display_name_);
@@ -2514,6 +2519,7 @@ bool TWPartition::RestoreTar(PartitionSettings* part_settings) {
     if (has_data_media_ && mount_point_ == "/data" && restore_file_system != current_file_system_) {
       gui2_console::warning("datamedia_fs_restore", restore_file_system);
       if (!WipeDataWithoutWipingMedia()) return false;
+      twrp_ufs_snapshot::ClearUfsSnapshotIfPresent();
     } else {
       if (!Wipe(restore_file_system)) return false;
     }
