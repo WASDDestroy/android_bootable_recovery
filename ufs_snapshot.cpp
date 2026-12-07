@@ -70,6 +70,17 @@ bool ReadTrimmedFile(const std::string& path, std::string* out) {
   return true;
 }
 
+std::string TrySnapshotCandidate(const std::string& device_dir) {
+  const std::string candidate = device_dir + "/ufssnapshot";
+  if (!IsDirectory(candidate)) return {};
+
+  std::string support;
+  if (ReadTrimmedFile(candidate + "/support", &support) && support.starts_with("true")) {
+    return candidate;
+  }
+  return {};
+}
+
 std::string FindUfsSnapshotBaseDir() {
   for (const char* driver_root : kDriverRoots) {
     DIR* dir = opendir(driver_root);
@@ -80,24 +91,46 @@ std::string FindUfsSnapshotBaseDir() {
       if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0) {
         continue;
       }
-      const std::string candidate = std::string(driver_root) + "/" + entry->d_name + "/ufssnapshot";
-      if (!IsDirectory(candidate)) continue;
-
-      std::string support;
-      if (ReadTrimmedFile(candidate + "/support", &support) && support == "true") {
-        found = candidate;
-        break;
-      }
+      found = TrySnapshotCandidate(std::string(driver_root) + "/" + entry->d_name);
+      if (!found.empty()) break;
     }
     closedir(dir);
     if (!found.empty()) return found;
   }
-  return {};
+
+  constexpr const char* kSocDevicesRoot = "/sys/devices/platform/soc";
+  DIR* soc_dir = opendir(kSocDevicesRoot);
+  if (soc_dir == nullptr) return {};
+
+  std::string found;
+  while (const dirent* entry = readdir(soc_dir)) {
+    if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0) {
+      continue;
+    }
+    if (std::strstr(entry->d_name, "ufs") == nullptr) continue;
+    found = TrySnapshotCandidate(std::string(kSocDevicesRoot) + "/" + entry->d_name);
+    if (!found.empty()) break;
+  }
+  closedir(soc_dir);
+  return found;
 }
 
-const char* ResolveGsortDevice() {
+std::string ExtractUfsDeviceName(const std::string& base_dir) {
+  constexpr const char* kSuffix = "/ufssnapshot";
+  if (!base_dir.ends_with(kSuffix)) return {};
+  const std::string parent = base_dir.substr(0, base_dir.size() - std::strlen(kSuffix));
+  const size_t slash = parent.rfind('/');
+  return slash == std::string::npos ? parent : parent.substr(slash + 1);
+}
+
+std::string ResolveGsortDevice(const std::string& base_dir) {
   for (const char* path : kGsortPaths) {
     if (access(path, F_OK) == 0) return path;
+  }
+  const std::string ufs_dev = ExtractUfsDeviceName(base_dir);
+  if (!ufs_dev.empty()) {
+    const std::string platform_path = "/dev/block/platform/soc/" + ufs_dev + "/by-name/gsort";
+    if (access(platform_path.c_str(), F_OK) == 0) return platform_path;
   }
   return kGsortPaths[0];
 }
@@ -147,29 +180,37 @@ SnapshotCategory ClassifyV2Slot(size_t record_index) {
   }
 }
 
-bool ParseCancelledZero(const std::string& value) {
-  if (value.empty() || value == "invalid") return false;
+bool IsBackupCancelled(const std::string& value) {
+  if (value.empty()) return false;
+  const int base =
+      (value.size() >= 2 && value[0] == '0' && (value[1] == 'x' || value[1] == 'X')) ? 16 : 10;
   errno = 0;
   char* end = nullptr;
-  const unsigned long parsed = std::strtoul(value.c_str(), &end, 0);
-  return errno == 0 && end != value.c_str() && *end == '\0' && parsed == 0;
+  const long long parsed = std::strtoll(value.c_str(), &end, base);
+  if (errno != 0 || end == value.c_str() || *end != '\0') {
+    LOGINFO("ufs_snapshot: backupcancelled='%s' parse failed, defaulting to 0\n", value.c_str());
+    return false;
+  }
+  LOGINFO("ufs_snapshot: backupcancelled='%s' -> %lld\n", value.c_str(), parsed);
+  return parsed != 0;
 }
 
-bool ReadGsortRecord(uint8_t* buf, int open_flags, android::base::unique_fd* out_fd = nullptr) {
-  const char* gsort_path = ResolveGsortDevice();
-  android::base::unique_fd fd(TEMP_FAILURE_RETRY(open(gsort_path, open_flags | O_CLOEXEC)));
+bool ReadGsortRecord(const std::string& base_dir, uint8_t* buf, int open_flags,
+                     android::base::unique_fd* out_fd = nullptr) {
+  const std::string gsort_path = ResolveGsortDevice(base_dir);
+  android::base::unique_fd fd(TEMP_FAILURE_RETRY(open(gsort_path.c_str(), open_flags | O_CLOEXEC)));
   if (!fd.ok()) {
-    LOGERR("ufs_snapshot: failed to open %s: %s\n", gsort_path, strerror(errno));
+    LOGERR("ufs_snapshot: failed to open %s: %s\n", gsort_path.c_str(), strerror(errno));
     return false;
   }
   if (lseek(fd.get(), kGsortSnapOffset, SEEK_SET) != kGsortSnapOffset) {
-    LOGERR("ufs_snapshot: failed to seek %s to 0x%llx: %s\n", gsort_path,
+    LOGERR("ufs_snapshot: failed to seek %s to 0x%llx: %s\n", gsort_path.c_str(),
            static_cast<unsigned long long>(kGsortSnapOffset), strerror(errno));
     return false;
   }
   if (!android::base::ReadFully(fd.get(), buf, kGsortSnapSize)) {
-    LOGERR("ufs_snapshot: failed to read %zu bytes from %s: %s\n", kGsortSnapSize, gsort_path,
-           strerror(errno));
+    LOGERR("ufs_snapshot: failed to read %zu bytes from %s: %s\n", kGsortSnapSize,
+           gsort_path.c_str(), strerror(errno));
     return false;
   }
   if (out_fd != nullptr) *out_fd = std::move(fd);
@@ -178,6 +219,12 @@ bool ReadGsortRecord(uint8_t* buf, int open_flags, android::base::unique_fd* out
 
 bool IsV1Idle(const std::string& status) {
   return status.empty() || status.starts_with("idle");
+}
+
+bool IsV2Controller(const std::string& base_dir, const std::string& version) {
+  const bool has_v2_status = access((base_dir + "/v2/status").c_str(), F_OK) == 0;
+  if (!version.empty()) return version == "0200" && has_v2_status;
+  return has_v2_status;
 }
 
 bool HasActiveV2Record(const std::string& v2_status) {
@@ -190,20 +237,19 @@ void ProbeV1(const std::string& base_dir, SnapshotProbeResult* result) {
     return;
   }
   result->has_clearable_state = !IsV1Idle(result->raw_status);
-  if (result->raw_status != "complete_backup") return;
+  if (!result->raw_status.starts_with("complete_backup")) return;
 
   std::string cancelled;
   if (!ReadTrimmedFile(base_dir + "/backupcancelled", &cancelled)) {
-    LOGERR("ufs_snapshot: failed to read %s/backupcancelled\n", base_dir.c_str());
-    return;
-  }
-  if (!ParseCancelledZero(cancelled)) {
-    LOGINFO("ufs_snapshot: backupcancelled='%s', skipping v1 restore entry\n", cancelled.c_str());
+    LOGINFO("ufs_snapshot: failed to read %s/backupcancelled, defaulting to 0\n", base_dir.c_str());
+  } else if (IsBackupCancelled(cancelled)) {
+    LOGINFO("ufs_snapshot: backupcancelled='%s' is non-zero, skipping v1 restore entry\n",
+            cancelled.c_str());
     return;
   }
 
   uint8_t buf[kGsortSnapSize] = {};
-  if (!ReadGsortRecord(buf, O_RDONLY)) return;
+  if (!ReadGsortRecord(base_dir, buf, O_RDONLY)) return;
   if (buf[kOffsetTimestamp] == 0) {
     LOGINFO("ufs_snapshot: gsort timestamp byte is zero, no v1 backup present\n");
     return;
@@ -215,6 +261,8 @@ void ProbeV1(const std::string& base_dir, SnapshotProbeResult* result) {
   entry.category = SnapshotCategory::kControllerV1;
   entry.raw_timestamp = ExtractV1Timestamp(buf);
   entry.formatted_timestamp = FormatSnapshotTimestamp(entry.raw_timestamp);
+  LOGINFO("ufs_snapshot: v1 backup found (raw='%s', formatted='%s')\n",
+          entry.raw_timestamp.c_str(), entry.formatted_timestamp.c_str());
   result->entries.push_back(std::move(entry));
 }
 
@@ -272,7 +320,7 @@ SnapshotProbeResult ProbeUfsSnapshots() {
   LOGINFO("ufs_snapshot: base='%s', version='%s'\n", result.base_dir.c_str(),
           result.version.c_str());
 
-  result.is_v2 = access((result.base_dir + "/v2/status").c_str(), F_OK) == 0;
+  result.is_v2 = IsV2Controller(result.base_dir, result.version);
   if (result.is_v2) {
     ProbeV2(result.base_dir, &result);
   } else {
@@ -282,14 +330,15 @@ SnapshotProbeResult ProbeUfsSnapshots() {
 }
 
 bool TriggerUfsSnapshotRestore(bool is_v2, uint8_t v2_slot) {
-  if (!IsUfsSnapshotSupported()) {
+  const std::string base_dir = FindUfsSnapshotBaseDir();
+  if (base_dir.empty()) {
     LOGERR("ufs_snapshot: controller not supported, refusing to arm restore\n");
     return false;
   }
 
   uint8_t buf[kGsortSnapSize] = {};
   android::base::unique_fd fd;
-  if (!ReadGsortRecord(buf, O_RDWR, &fd)) return false;
+  if (!ReadGsortRecord(base_dir, buf, O_RDWR, &fd)) return false;
 
   if (!is_v2 && buf[kOffsetTimestamp] == 0) {
     LOGERR("ufs_snapshot: v1 metadata timestamp is empty in gsort\n");
@@ -324,7 +373,9 @@ bool ClearUfsSnapshot(int timeout_sec) {
   if (base_dir.empty()) return true;
 
   if (timeout_sec < 1) timeout_sec = 1;
-  const bool is_v2 = access((base_dir + "/v2/status").c_str(), F_OK) == 0;
+  std::string version;
+  ReadTrimmedFile(base_dir + "/version", &version);
+  const bool is_v2 = IsV2Controller(base_dir, version);
 
   if (is_v2) {
     std::string v2_status;
