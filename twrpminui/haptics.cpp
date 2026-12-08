@@ -46,6 +46,9 @@
 #ifdef USE_QTI_AIDL_HAPTICS
 #include <aidl/android/hardware/vibrator/IVibrator.h>
 #include <android/binder_manager.h>
+#include <algorithm>
+using ::aidl::android::hardware::vibrator::Effect;
+using ::aidl::android::hardware::vibrator::EffectStrength;
 using ::aidl::android::hardware::vibrator::IVibrator;
 #ifdef USE_QTI_AIDL_HAPTICS_FQNAME
 static const std::string kVibratorInstance = std::string("android.hardware.vibrator.") + USE_QTI_AIDL_HAPTICS_FQNAME;
@@ -106,6 +109,45 @@ int vibrate(int timeout_ms)
         cached_vib = IVibrator::fromBinder(ndk::SpAIBinder(AServiceManager_checkService(kVibratorInstance.c_str())));
     std::shared_ptr<IVibrator> vib = cached_vib;
     if (vib != nullptr) {
+        const int32_t perform_effect = property_get_int32("ro.twrp.haptics.perform_effect", -1);
+        if (perform_effect >= 0) {
+            const Effect effect = static_cast<Effect>(perform_effect);
+            const int32_t strength_val = std::clamp(
+                property_get_int32("ro.twrp.haptics.perform_strength", static_cast<int32_t>(EffectStrength::STRONG)),
+                static_cast<int32_t>(EffectStrength::LIGHT),
+                static_cast<int32_t>(EffectStrength::STRONG));
+            const EffectStrength strength = static_cast<EffectStrength>(strength_val);
+#ifdef USE_QTI_AIDL_HAPTICS_FIX_OFF
+            std::thread([vib, effect, strength, timeout_ms] {
+                static std::mutex perform_mutex;
+                std::lock_guard<std::mutex> perform_guard(perform_mutex);
+                int32_t length_ms = 0;
+                const auto status = vib->perform(effect, strength, nullptr, &length_ms);
+                if (status.isOk()) return;
+                if (status.getStatus() == STATUS_OK) {
+                    // Explicit HAL rejection (e.g. missing firmware): fall back to timed on().
+                    const auto on_status = vib->on((uint32_t)timeout_ms, nullptr);
+                    if (on_status.isOk()) {
+                        vib_on_count++;
+                        usleep(timeout_ms * 1000);
+                        vib_on_count--;
+                        if (!vib_on_count) vib->off();
+                    } else if (on_status.getStatus() == STATUS_OK) {
+                        twrpminui::play_force_feedback(timeout_ms);
+                    }
+                }
+            }).detach();
+            return 0;
+#else
+            int32_t length_ms = 0;
+            const auto status = vib->perform(effect, strength, nullptr, &length_ms);
+            if (status.isOk()) return 0;
+            if (status.getStatus() != STATUS_OK) {
+                cached_vib = nullptr;
+                return -1;
+            }
+#endif
+        }
 #ifdef USE_QTI_AIDL_HAPTICS_FIX_OFF
         std::thread([vib, timeout_ms] {
             const auto status = vib->on((uint32_t)timeout_ms, nullptr);
